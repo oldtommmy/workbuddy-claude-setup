@@ -1,0 +1,14 @@
+.DS_Store
+workbuddy-native/.venv/
+workbuddy-native/logs/
+workbuddy-native/run/
+workbuddy-native/data/manager/*
+!workbuddy-native/data/manager/.gitkeep
+workbuddy-native/data/workbuddy2api/config.json
+workbuddy-native/data/workbuddy2api/auths/*
+!workbuddy-native/data/workbuddy2api/auths/.gitkeep
+workbuddy-native/data/workbuddy2api/data/*
+!workbuddy-native/data/workbuddy2api/data/.gitkeep
+*.cookie
+*.balance.json
+*.last
