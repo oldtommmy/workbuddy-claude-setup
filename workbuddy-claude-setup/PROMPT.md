@@ -1,119 +1,143 @@
-# 任务：在新 Mac 上配好轻量 workbuddy 网关 + Claude Code / cc-switch + Claude 桌面端费用状态栏
+# 任务：在新 Mac 上从零配好 wb-api 轻量原生网关 + CC Switch + Claude Desktop + 费用状态栏
 
-你是一名在本机 macOS 终端里工作的 agent。把本压缩包解压到这台新 Mac 后，按下面步骤部署并验证。
-不用 Docker、不用虚拟机；后端使用包内的 `workbuddy-native/`（macOS 原生部署，内存约 80–110MB）。
+你是一名在这台 macOS 上工作的 agent。本压缩包不包含 Claude Desktop、CC Switch 等可下载的 App，也不包含任何账号凭据；请按下述步骤**检查并下载安装缺失的软件、配置、验证**。需要真人操作的只有：输入 sudo 密码、在面板扫码授权 workbuddy 账号、登录 Claude 账号、在 CC Switch 里确认授权/登录（如有）。
 
-## 压缩包结构
+## 包结构
 
 ```
-workbuddy-claude-setup/        安装脚本、本教程、README、状态栏 skill
-cc-cost-statusline/            状态栏独立拷贝（脚本 + install/configure/uninstall）
-workbuddy-native/              轻量原生后端（仓库不含任何账号数据与密钥）
-  ├── workbuddy                统一控制脚本：start / stop / restart / status / logs / open
-  ├── bootstrap.sh             首次运行：创建 .venv、安装依赖、生成 config.json（随机 api_key）
-  ├── .env                     原生模式环境变量（全部用 $ROOT 相对解析）
-  ├── app/                     官方 release v2.12.8 面板源码 + 已构建 web/out
+workbuddy-claude-setup/        教程、状态栏安装/配置脚本、桌面启动器安装脚本、skill
+cc-cost-statusline/            状态栏独立包（脚本 + README + skill + 安装脚本）
+workbuddy-native/              wb-api 原生后端（无 Docker / 无 VM，不含账号数据）
+  ├── workbuddy                控制脚本：start / stop / restart / status / logs / open
+  ├── bootstrap.sh             创建 .venv、装依赖、生成随机 api_key 的 data/workbuddy2api/config.json
+  ├── .env                     原生模式环境变量（$ROOT 相对解析）
+  ├── app/                     官方 release v2.12.8 面板源码 + 已构建 web/out + upstream 源码
   ├── bin/workbuddy2api        Apple Silicon 原生二进制（Go 编译）
-  ├── cc-cost-statusline.py    状态栏脚本副本
-  └── data/                    首次运行/面板操作后生成：
-      ├── manager/             manager.db、users.json、initial-admin-password.txt（首次启动自动生成）
-      └── workbuddy2api/       config.example.json、start/stop 脚本；config.json 与 auths/ 由 bootstrap/扫码生成
+  └── data/                    运行后生成数据（仓库只带 config.example.json 与 start/stop 脚本）
+wb-api.app                     桌面一键启动器（可选）
+launcher/                      启动器 Swift 源码与 build.sh
 ```
 
-> 注意：仓库不含账号登录态、API Key、管理员密码或历史请求数据库。运行后生成的 `data/manager/`、`data/workbuddy2api/auths/`、`data/workbuddy2api/config.json` 属于本地私密数据，**不要提交或公开分享**。
+## 0. 检查环境，缺失的软件按需安装
 
-## 0. 环境要求
+先检查（不要跳过检查重复安装）：
 
-- macOS（Apple Silicon；`bin/workbuddy2api` 是 arm64 二进制。若是 Intel Mac，需要 `brew install go` 后在 `app/upstream` 中重新 `CGO_ENABLED=0 go build -o ../../bin/workbuddy2api ./cmd/server`）
-- Python 3.11+：`brew install python@3.12`（`bootstrap.sh` 会自动找 `/opt/homebrew/bin/python3.12`）
-- 已安装 Claude Desktop（Claude Code / 3p 版均可）与 cc-switch
-- 可选：`curl`、`python3`（系统自带即可）
-- 不需要 Docker / Colima / 虚拟机
+```bash
+sw_vers
+uname -m                                  # 期望 arm64（Apple Silicon）
+command -v brew || echo "NO_BREW"
+ls -d "/Applications/Claude.app" 2>/dev/null || echo "NO_CLAUDE"
+ls -d "/Applications/CC Switch.app" 2>/dev/null || echo "NO_CC_SWITCH"
+ls -d "/Applications/Claude Code.app" 2>/dev/null || command -v claude || echo "NO_CLAUDE_CODE_CLI"
+command -v python3.12 || command -v python3
+```
+
+按下面对应处理：
+
+### 0.1 Homebrew（没有就装）
+
+```bash
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+# Apple Silicon 需要让当前 shell 找到 brew：
+eval "$(/opt/homebrew/bin/brew shellenv)"
+# Intel 用：eval "$(/usr/local/bin/brew shellenv)"
+```
+
+### 0.2 Python 3.11+
+
+```bash
+brew install python@3.12
+```
+
+### 0.3 Claude Desktop（没有就下载安装）
+
+优先 Homebrew（官方 cask）：
+
+```bash
+brew install --cask claude
+```
+
+或手动下载官方安装包：https://claude.com/download （下载 macOS Universal DMG，拖入 Applications）。
+
+**教用户登录 Claude Desktop：**
+
+1. 打开 `/Applications/Claude.app`。
+2. 在登录页选择 Log in / Sign in，使用用户的 Claude 账号（邮箱、Google 或组织 SSO）登录；按页面提示完成邮箱/验证码验证。
+3. 登录后进入主界面；如使用 Claude Desktop 的 Code 功能，切到 Code 标签页（本状态栏就是显示在 Code 输入框上方）。
+4. 若用户走的是官方 Claude 订阅并需要在 CC Switch 里用官方供应商：在 CC Switch 切到 `Claude Official`，完全退出并重开 Claude，再按 Claude 的 OAuth/登录页面完成授权；如果使用我们配置的 workbuddy 自定义供应商，Claude Desktop 仍需先完成上面的账号登录以打开应用，模型请求则经 CC Switch 转发到 workbuddy。
+
+### 0.4 CC Switch（没有就下载安装）
+
+优先 Homebrew：
+
+```bash
+brew install --cask cc-switch
+```
+
+或手动下载（Universal，已签名/公证）：
+https://github.com/farion1231/cc-switch/releases （选 `CC-Switch-v*-macOS.dmg`，拖入 Applications）。
+
+**CC Switch 首次启动与登录说明：**
+
+- 打开 `/Applications/CC Switch.app`。CC Switch 本身**不需要注册账号**；它会自动导入已有的 Claude Code / Claude Desktop 配置，并内置 `Claude Official` 等供应商。
+- 需要为每个工具（Claude Code / Claude Desktop）单独添加供应商并启用；自定义供应商直接把 API Key 填进去即可，无需 OAuth 登录。
+- 如果用户要使用官方订阅账号：在侧栏 `Accounts` 管理 Claude/ChatGPT 等登录，或切到 `Claude Official` 后在 Claude 里完成 OAuth 登录。
+- 使用自定义供应商 + Routing 时保持 CC Switch 运行（尤其是 Claude Desktop，退出 CC Switch 会断开本地路由）。
+
+### 0.5 Claude Code CLI（可选，只在终端用 Claude Code 时需要）
+
+```bash
+brew install --cask claude-code
+```
 
 ## 1. 放置位置（重要）
 
-**不要解压到 `~/Desktop` 下面**：Claude 桌面端启动的状态栏子进程受系统权限限制，读不到桌面目录下的 SQLite（会报 `authorization denied`，余额和积分会缺失）。
-
-推荐解压到家目录或普通工程目录：
+**不要解压到 `~/Desktop` 下**：Claude 桌面端启动的状态栏子进程受 macOS 权限限制，读不到桌面目录下的 SQLite（会报 `authorization denied`，状态栏会缺积分/余额）。
 
 ```bash
-mkdir -p ~/coding/tools
-cd ~/coding/tools
-unzip /path/to/workbuddy-claude-setup.zip
+mkdir -p ~/workbuddy-claude-setup
+# 把整个压缩包解压到 ~/workbuddy-claude-setup/（或 git clone 到该目录）
+# 下文假设：
+#   ~/workbuddy-claude-setup/workbuddy-native
+#   ~/workbuddy-claude-setup/workbuddy-claude-setup
+#   ~/workbuddy-claude-setup/cc-cost-statusline
 ```
 
-下面假设解压后路径为：
-
-```
-~/coding/tools/workbuddy-claude-setup
-~/coding/tools/workbuddy-native
-~/coding/tools/cc-cost-statusline
-```
-
-如果你已经在别处运行过 workbuddy-native 且数据在桌面下，把数据目录挪到 `~/Library/Application Support/workbuddy-native-data` 并在项目内留软链（并同步改状态栏 `wb_db`）。全新解压不需要做这一步。
-
-## 2. 启动轻量原生后端
+## 2. 启动 wb-api 原生后端并登录面板
 
 ```bash
-cd ~/coding/tools/workbuddy-native
-./bootstrap.sh          # 仅首次：创建 .venv 并 pip install -r app/server/requirements.txt
-./workbuddy start       # 启动上游 :7863 + 面板 :7864，等待健康后返回
-./workbuddy status      # 应看到面板/上游运行中、端口 200、账号数 >= 1
+cd ~/workbuddy-claude-setup/workbuddy-native
+./bootstrap.sh          # 创建 .venv、安装依赖、生成 data/workbuddy2api/config.json（随机 api_key）
+./workbuddy start       # 启动上游 :7863 + 面板 :7864
+./workbuddy status      # 面板/上游运行中、健康 200；首次账号数为 0
 ```
 
-验证：
+健康检查：
 
 ```bash
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:7864/healthz   # 期望 200
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:7863/healthz   # 401 也正常（无鉴权时）
+curl -s -o /dev/null -w 'manager:%{http_code}\n' http://127.0.0.1:7864/healthz   # 期望 200
+curl -s -o /dev/null -w 'upstream:%{http_code}\n' http://127.0.0.1:7863/healthz  # 401 也正常（无鉴权）
 ```
 
-- 面板地址：`http://127.0.0.1:7864`（仅监听本机）
-- 管理员账号：`admin`，首次启动会随机生成密码并写入 `data/manager/initial-admin-password.txt`
-- 首次启动时账号数为 0：浏览器打开面板 →「账号」→ 添加账号 → 用微信/QQ 扫码授权；登录态保存在 `data/workbuddy2api/auths/`
-- 可选后台常驻：`./workbuddy install-agent`（写 `~/Library/LaunchAgents/com.workbuddy.native.plist`，登录时自动 `start`）；`./workbuddy uninstall-agent` 移除
-- 常用命令：
+**面板登录 + 添加账号 + 创建 API Key：**
+
+1. 浏览器打开 `http://127.0.0.1:7864`。
+2. 用户名 `admin`，初始密码在 `~/workbuddy-claude-setup/workbuddy-native/data/manager/initial-admin-password.txt`（首次启动自动生成）。登录后建议在「设置 → 管理用户」改密码。
+3. 打开面板「账号」页 → 添加账号 → 用微信/QQ 扫码授权；完成后 `./workbuddy status` 的账号数应 ≥ 1。
+4. 打开「API Key」页新建 key（名称随意，如 `cc`），复制得到的 `wbk_...`。
+   也可以用命令创建（先登录拿 cookie）：
 
 ```bash
-./workbuddy stop
-./workbuddy restart
-./workbuddy restart-upstream
-./workbuddy logs manager -f     # 面板日志
-./workbuddy logs upstream       # 上游业务日志
-./workbuddy logs chat           # 逐请求对话日志
-./workbuddy open                # 打开面板
-```
-
-验证面板与上游连接（需要管理员登录后的 cookie）：
-
-```bash
-PW=$(cat data/manager/initial-admin-password.txt)
+PW=$(cat ~/workbuddy-claude-setup/workbuddy-native/data/manager/initial-admin-password.txt)
 curl -s -c /tmp/wbm.cookie -H 'Content-Type: application/json' \
   -d "{\"username\":\"admin\",\"password\":\"$PW\"}" http://127.0.0.1:7864/api/login
-curl -s -b /tmp/wbm.cookie http://127.0.0.1:7864/api/upstream/status   # 期望含 "connected":true
+curl -s -b /tmp/wbm.cookie http://127.0.0.1:7864/api/upstream/status   # 期望 "connected":true
 curl -s -b /tmp/wbm.cookie http://127.0.0.1:7864/api/accounts         # 扫码后 total >= 1
-
-# 创建供 cc-switch 使用的 API Key（返回 wbk_...）
-curl -s -b /tmp/wbm.cookie -H 'Content-Type: application/json' -d '{"name":"cc"}' http://127.0.0.1:7864/api/keys
+curl -s -b /tmp/wbm.cookie -H 'Content-Type: application/json' \
+  -d '{"name":"cc"}' http://127.0.0.1:7864/api/keys                    # 返回 {"key":"wbk_..."}
 ```
 
-## 3. 配置 cc-switch（Claude Code → workbuddy 网关）
-
-在 cc-switch 中编辑/新建 Claude 供应商 `workbuddy`：
-
-| 配置项 | 值 |
-|---|---|
-| 请求地址（Base URL） | `http://127.0.0.1:7864`（**不要带 `/v1`**；cc-switch 会自己拼 `/v1/messages`，带 `/v1` 会变成 `/v1/v1/messages` 返回 405） |
-| 接口类型 | Anthropic Messages（原生） |
-| Sonnet 映射 | 实际请求模型 `deepseek-v4.1-flash` |
-| Opus 映射 | 实际请求模型 `kimi-k3.1-pro` |
-| Haiku 映射（若有） | 实际请求模型 `deepseek-v4.1-flash` |
-
-要点：
-
-- 实际请求模型名必须**全小写连字符**；若上游返回 503 `model service info not found`，换成面板/上游当前可用的模型名，不要用大写或自己加后缀。
-- 在面板「API Key」里创建一个 key（上面那条 `POST /api/keys {"name":"cc"}` 会返回 `wbk_...`），cc-switch 的鉴权 token 填它或按 cc-switch 界面要求填。
-- 验证网关（把 `wbk_...` 换成面板生成的 key）：
+5. 验证网关（把 `wbk_...` 换成面板创建的 key）：
 
 ```bash
 curl -s http://127.0.0.1:7864/v1/messages \
@@ -121,35 +145,81 @@ curl -s http://127.0.0.1:7864/v1/messages \
   -H "anthropic-version: 2023-06-01" \
   -H "Content-Type: application/json" \
   -d '{"model":"deepseek-v4.1-flash","max_tokens":4,"messages":[{"role":"user","content":"hi"}]}'
-# 期望返回 200 和 JSON 内容
+# 期望 HTTP 200 和 JSON 响应
 ```
 
-- Claude Code / 桌面端需要走 cc-switch 代理（默认 `http://127.0.0.1:15721`），并在 cc-switch 里把 Claude 当前供应商切到 `workbuddy`。
+常用命令：`./workbuddy stop | restart | status | logs manager|upstream|chat | open`；可选 `./workbuddy install-agent` 登录自启。
 
-## 4. 安装 Claude 桌面端费用状态栏
+## 3. 配置 CC Switch，让 Claude 走 wb-api
 
-状态栏显示一行：`实际模型 │ 会话 ¥费用 · 积分 │ 今日 ¥费用 · 积分 │ 余 积分`，颜色只用 ANSI 31–36 / 91–96；新对话没有请求记录时输出空行（不显示）；有新消耗时会自动向本机 manager 拉取腾讯实时积分（有 5 秒冷却，无新请求不重复请求上游）。
+打开 `/Applications/CC Switch.app`（如果尚未安装见第 0.4 步）。
 
-1. 安装到 root 属主位置（桌面端安全校验要求程序及父目录不能被其他用户写；`/usr/local/bin` 默认满足）：
+### 3.1 添加 workbuddy 供应商
+
+1. 在 CC Switch 侧栏选中要用的工具：`Claude Code` 和/或 `Claude Desktop`（两个都需要就各配一次）。
+2. 点右上角 `+`（Add Provider）→ 选择自定义配置（Create Custom / Custom）。
+3. 填写：
+   - 名称：`workbuddy`
+   - API 地址 / Base URL：`http://127.0.0.1:7864`（**不要带 `/v1`**；cc-switch 会自己拼 `/v1/messages`，带 `/v1` 会变成 `/v1/v1/messages` 返回 405）
+   - API Key：第 2 步创建的 `wbk_...`
+   - 上游格式（Upstream Format / Advanced Options）：保持 **Anthropic Messages（原生）**，不要选 Chat Completions / Responses / Gemini
+   - 模型映射（Model Mapping，尤其 Claude Desktop 需要）：
+     - Sonnet → `deepseek-v4.1-flash`
+     - Opus → `kimi-k3.1-pro`
+     - Haiku → `deepseek-v4.1-flash`
+   - 如果实际模型名报 503 `model service info not found`：模型名必须**全小写连字符**，不要用大写或自行加后缀；以面板/上游当前可用模型为准。
+4. 保存后选中 `workbuddy`，点击 `Enable`（启用）。
+
+### 3.2 开启本地代理（Routing）
+
+- 在该工具的 `Direct` / `Routing` 标签里切到 **Routing**，点击 **Start routing**；本地代理地址默认 `http://127.0.0.1:15721`。
+- CC Switch 会把 Claude 的配置改为本地代理地址 + 占位 Key（`PROXY_MANAGED`）；真实 API Key 和模型映射保存在 CC Switch 自身。
+- **Claude Desktop 使用 Routing 时必须保持 CC Switch 常驻**；切换后要**完全退出并重新打开 Claude Desktop**（⌘Q 后重开）。
+- Claude Code 切换供应商后不需要重启，后续请求立即生效。
+- 如界面文字与本教程略有版本差异，以 CC Switch 当前界面为准；核心是：自定义供应商 + Anthropic 原生格式 + 开启 Routing/启用。
+
+### 3.3 验证 Claude 走通
+
+1. 确保 `./workbuddy status` 上下游运行。
+2. 在 Claude Desktop（或 Claude Code）切到 Sonnet 发一条消息。
+3. 检查 CC Switch 请求日志或 `~/.cc-switch/cc-switch.db`：
 
 ```bash
-cd ~/coding/tools/workbuddy-claude-setup
-bash install.sh        # 等价于 sudo install -m 755 -o root -g wheel cc-cost-statusline.py /usr/local/bin/cc-cost-statusline
+python3 - <<'PY'
+import sqlite3, os
+p = os.path.expanduser("~/.cc-switch/cc-switch.db")
+con = sqlite3.connect(p)
+print(con.execute("SELECT created_at, request_model, model, status_code FROM proxy_request_logs ORDER BY created_at DESC LIMIT 3").fetchall())
+PY
 ```
 
-2. 写状态栏配置（顶层键 `sessionStatusLine`，绝不能放在 `appearance` 下）：
+   `status_code` 应为 200，`model` 应为 `deepseek-v4.1-flash` 或 `kimi-k3.1-pro`。
+4. 在面板日志确认能看到对应请求（`./workbuddy logs manager` 或面板请求记录）。
+
+## 4. 安装状态栏（Claude Desktop 输入框上方）
+
+状态栏显示：`实际模型 │ 会话 ¥费用 · 积分 │ 今日 ¥费用 · 积分 │ 余 积分`（带 ANSI 颜色，一行）。有新 workbuddy 请求时会自动调用本机 manager 拉取腾讯实时积分；新对话在产生第一条请求前输出空行（不显示）。
+
+1. 安装程序（需要用户在终端输入一次 sudo 密码；Claude 不能自己跑 sudo）：
 
 ```bash
-python3 configure.py
+cd ~/workbuddy-claude-setup/workbuddy-claude-setup
+bash install.sh        # sudo install -m 755 -o root -g wheel cc-cost-statusline.py /usr/local/bin/cc-cost-statusline
 ```
 
-3. 写数据源配置 `~/.claude/cc-cost-statusline.json`（`wb_db` 指向你的 workbuddy-native 数据；如果 manager 管理员密码不是初始密码，再加 `manager_password`）：
+2. 写入 Claude Desktop 配置（顶层键 `sessionStatusLine`，**绝不能放在 `appearance` 下**）：
+
+```bash
+python3 configure.py  # 自动备份并写入 configLibrary 的当前 appliedId 配置
+```
+
+3. 写数据源配置 `~/.claude/cc-cost-statusline.json`（把路径改成实际 workbuddy-native 路径；如果面板管理员改过密码，再加 `"manager_password": "..."`）：
 
 ```bash
 python3 - <<'PY'
 import json, os
 cfg = {
-    "wb_db": os.path.expanduser("~/coding/tools/workbuddy-native/data/manager/manager.db"),
+    "wb_db": os.path.expanduser("~/workbuddy-claude-setup/workbuddy-native/data/manager/manager.db"),
     "usd_cny": 7.1,
     "manager_url": "http://127.0.0.1:7864"
 }
@@ -160,55 +230,66 @@ print("已写入", p, cfg)
 PY
 ```
 
-   - 确保 `wb_db` 路径不在 `~/Desktop` 下（见第 1 步）。
-   - 如果目录不是上面这个路径，把 `wb_db` 改成实际路径。
-   - `manager_url` 默认 `http://127.0.0.1:7864`；`usd_cny` 默认 7.1；`manager_password` 默认读 manager 数据目录的 `initial-admin-password.txt`。
+   - `wb_db` 必须在非 `~/Desktop` 路径下。
+   - `manager_url` 默认 `http://127.0.0.1:7864`；`usd_cny` 默认 7.1；`manager_password` 不写时读取 `initial-admin-password.txt`。
 
-4. 重启 Claude 桌面端。
+4. 完全退出并重启 Claude Desktop。之后在「会话打开 / 一轮结束 / 聚焦 / 切换模型」时状态栏会自动刷新。
 
 5. 验证：
 
 ```bash
-# 触发一次并查看调试信息（包含原始 payload、渲染文本、ERR）
-cat ~/.claude/cc-cost-statusline.last
-
-# 手动测试当前会话（用你实际的 local_xxx session id）
+tail -5 ~/.claude/cc-cost-statusline.last
+# 手动测试（把 local_xxx 换成实际会话 id；或直接看 Claude 里显示）
 echo '{"session_id":"local_xxx","model":{"id":"claude-sonnet-5","display_name":"Sonnet 5"}}' \
   | /usr/local/bin/cc-cost-statusline | cat -v
 ```
 
-正常输出类似：
+正常应看到类似：
 
 ```
 deepseek-v4.1-flash │ 会话 ¥4.28 · 222 积分 │ 今日 ¥4.28 · 222 积分 │ 余 1587 积分
 ```
 
-## 5. 端到端验收清单
+## 5. 可选：桌面一键启动器 wb-api.app
 
-- `./workbuddy status`：面板 200、上游 200；扫码后账号数 ≥ 1
-- 面板 API：`/api/upstream/status` 含 `"connected": true`；`/api/accounts`（带 cookie）`total >= 1`；`/api/keys` 能生成 `wbk_...`
-- cc-switch 里用 `workbuddy` 发一条消息：`~/.cc-switch/cc-switch.db` 的 `proxy_request_logs` 最新行 `status_code=200`
-- 状态栏：在 Claude 桌面端当前会话应显示 `实际模型 │ 会话 ¥… · … 积分 │ 今日 ¥… · … 积分 │ 余 … 积分`；有新的消耗后余额会更新；新开对话在没有第一条请求前不显示
-- 若状态栏只显示 `¥` 没有积分，或 `.last` 里 `ERR` 有 `authorization denied`：检查 `wb_db` 是否在桌面目录、manager 是否在运行（`./workbuddy status`）
-- 若状态栏不刷新：检查 `~/.claude/cc-cost-statusline.last` 的修改时间，以及 Claude 桌面端 `configLibrary/<appliedId>.json` 顶层是否有 `sessionStatusLine`
+包内带了一个可选的桌面启动器（双击会执行 `workbuddy start` 并打开面板，失败会弹窗）。安装：
 
-## 6. 迁移 / 日常注意
+```bash
+cd ~/workbuddy-claude-setup/workbuddy-claude-setup
+bash install-launcher.sh
+```
 
-- 状态栏脚本在 manager 有新请求时调用 `POST /api/accounts/refresh-credits?force=true` 拉取实时余额；管理员会话 cookie 缓存在 `~/.claude/cc-cost-statusline.cookie`，最近查询状态在 `~/.claude/cc-cost-statusline.balance.json`（自动生成，不要放进压缩包/ZIP 分享）。
-- 换机器后若账号登录态过期：打开面板重新扫码；面板启动后上游会自动重载。
-- 升级 workbuddy-manager：下载新 release 解压覆盖 `app/`（保留 `data/` 与 `.env`），重建 `bin/workbuddy2api`（如有 Go 源码变更）并 `./workbuddy restart`。详见 `workbuddy-native/README.md`。
-- 本包还附带 `workbuddy-claude-setup/setup-workbuddy.sh`（Docker/Colima 旧方案，可选，仅在你不想用原生版时参考）。
+它会把 `wb-api.app` 复制到桌面，并把 workbuddy-native 路径写入 `~/.config/wb-api/root`。Intel Mac 或需要重编时：`bash ~/workbuddy-claude-setup/launcher/build.sh`。
+
+## 6. 验收清单
+
+- [ ] `./workbuddy status`：面板 200、上游 200；扫码后账号数 ≥ 1
+- [ ] 面板 API：`/api/upstream/status` 含 `"connected": true`；`/api/keys` 能生成 `wbk_...`
+- [ ] CC Switch 中 `workbuddy` 供应商已启用并开启 Routing；`127.0.0.1:15721` 在监听（`lsof -nP -iTCP:15721 -sTCP:LISTEN`）
+- [ ] Claude Desktop 已登录，Code 输入框发消息后 `proxy_request_logs` 最新行 `status_code=200`
+- [ ] Claude 输入框上方出现状态栏，显示实际模型（如 `deepseek-v4.1-flash`）、会话/今日 ¥ 与积分、余额
+- [ ] 产生新的 workbuddy 请求后，状态栏余额积分自动更新；新对话未发消息时不显示
+- [ ] 重启 Claude 后状态栏仍在；`~/.claude/cc-cost-statusline.last` 无 `ERR`
 
 ## 7. 常见问题
 
 | 现象 | 处理 |
 |---|---|
-| 状态栏显示估算或缺余额 | 多半是 `wb_db` 指向 `~/Desktop/...` 或 manager 没启动；看 `~/.claude/cc-cost-statusline.last` 的 `ERR` |
-| cc-switch 请求 405 | 请求地址去掉 `/v1` |
-| 上游 503 `model service info not found` | 模型名必须全小写且当前可用，不要自行加 `-1214` 等后缀；用面板/上游返回的模型名 |
-| `:7863/healthz` 返回 401 | 正常：上游健康检查不带 API Key 会 401，以面板 `/api/upstream/status` 的 `connected:true` 为准 |
-| 面板端口 7864 被占用 | `lsof -nP -iTCP:7864 -sTCP:LISTEN`，先 `./workbuddy stop` 再启动 |
-| 状态栏新对话不显示 | 预期行为：新对话没有请求记录前不显示，发出第一条请求后出现 |
-| 状态栏余额一直不更新 | 确认 manager 在运行；若改了管理员密码，在 `~/.claude/cc-cost-statusline.json` 加 `manager_password`，或删除 cookie 文件让其重新登录 |
+| 状态栏缺积分/余额，`.last` 里 `ERR wb:...authorization denied` | `wb_db` 指向了 `~/Desktop`；把项目挪到 `~/` 下或改 `wb_db` 路径 |
+| 状态栏只显示 ¥ 没有积分 | manager 没启动（`./workbuddy status`）或 `wb_db` 路径错 |
+| Claude 请求 405 | CC Switch 里 Base URL 带了 `/v1`，去掉 |
+| 上游 503 `model service info not found` | 模型名必须全小写、当前可用；用面板/上游返回的模型名，不要自行加后缀 |
+| `:7863/healthz` 401 | 正常：上游健康检查无 API Key 会 401；以面板 `/api/upstream/status` 的 `connected:true` 为准 |
+| Claude Desktop 用不了/连不上 | 确认 CC Switch 还开着（Routing 模式不能退出）；完全退出并重开 Claude Desktop |
+| 状态栏余额一直不更新 | 确认 manager 运行；若改过管理员密码，在 `~/.claude/cc-cost-statusline.json` 加 `manager_password`，并删除 `~/.claude/cc-cost-statusline.cookie` 后重试 |
+| 新对话不显示状态栏 | 预期行为：第一条请求产生后才会显示 |
+| `bootstrap.sh` 装依赖失败 | 确认 Python 3.11+ 和网络/PyPI；必要时 `export https_proxy=...` 后重试 |
+| 端口占用 | `lsof -nP -iTCP:7864 -sTCP:LISTEN`，先 `./workbuddy stop` |
 
-最后向用户汇报：面板地址、cc-switch 当前配置、状态栏实测输出（打码密钥/密码）、以及是否所有验收项通过。
+## 8. 安全与清理
+
+- 运行后生成的 `workbuddy-native/data/manager/`（含 `manager.db`、`users.json`、`initial-admin-password.txt`）、`workbuddy-native/data/workbuddy2api/auths/`、`workbuddy-native/data/workbuddy2api/config.json`（含随机 API Key）都是本地私密数据，**不要提交到 git 或发给别人**；包内 `.gitignore` 已忽略这些路径。
+- 状态栏生成的 `~/.claude/cc-cost-statusline.cookie`、`~/.claude/cc-cost-statusline.balance.json` 也不要分享。
+- 本项目不内置 Claude Desktop / CC Switch，请只从官方渠道下载（brew cask 或上面的官方链接）。
+
+最后向用户汇报：已安装的软件版本、面板地址、CC Switch 供应商与 Routing 状态、Claude 登录情况、状态栏实测输出（打码 key/password）以及验收项是否全部通过。

@@ -36,6 +36,8 @@ cd workbuddy-native
 
 登录自启（可选）：`./workbuddy install-agent`（写入 `~/Library/LaunchAgents/com.workbuddy.native.plist`，登录时执行 `workbuddy start`）；`./workbuddy uninstall-agent` 移除。
 
+桌面一键启动（可选）：在 `../workbuddy-claude-setup` 目录运行 `bash install-launcher.sh`，会把 `../wb-api.app` 复制到桌面并记录本目录路径；双击即可启动并打开面板。
+
 ## 目录结构
 
 ```
