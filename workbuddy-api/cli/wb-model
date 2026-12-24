@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""wb-model — 给斜杠命令 /wb-model 和终端用的薄封装，参数解析后转调 `wb switch`。
+"""wb-model — /wb-model 斜杠命令的薄封装，也自带终端交互式二级菜单。
 
-用法：
-  wb-model                              当前状态 + 免费/低价候选速览 + 用法
-  wb-model status [--json]              只看当前状态
-  wb-model <模型> [--slot ...]          把槽位切到该模型（裸名自动识别版本；可透传 --slot/--dry-run）
-  wb-model <sonnet|opus|haiku|...> <模型>   只切某档位（语法糖，等价 wb switch use <模型> --slot <档位>）
-  wb-model cn [--dry-run]               切回国内版默认模型（wb switch cn）
-  wb-model global [--dry-run]           切到国际版账号池、模型名不变（wb switch global）
-  wb-model -h | --help | help           帮助
+两种形态：
+1) 带参数（脚本 / slash command / 非 TTY）→ 参数解析后直接调 `wb switch`：
+     wb-model                              当前状态 + 免费/低价候选速览（非交互）
+     wb-model status                       只看当前状态
+     wb-model <模型> [--slot ...]          切模型（裸名自动识别版本）
+     wb-model sonnet <模型>                只切某档位
+     wb-model cn | global [--dry-run]      切回国内默认 / 切国际版账号池
 
+2) 交互式（终端里直接敲 `wb-model` 或加 `-i` / `--interactive`）→ 上下箭头二级菜单：
+     ↑↓ 或 j/k 移动 · Enter 确认 · Esc/返回 上一级 · q 退出
+     选模型时可直接打字过滤（如输入 gpt），Backspace 删字
 只调 `wb`（HTTP API），不改 cc-switch 的任何文件。
 """
 from __future__ import annotations
@@ -17,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import select
 import shutil
 import subprocess
 import sys
@@ -25,7 +28,8 @@ TIERS = ("default", "sonnet", "opus", "haiku", "small", "subagent")
 
 USAGE = """\
 用法:
-  wb-model                                 当前状态 + 候选速览 + 用法
+  wb-model                                 终端交互菜单（非 TTY 时打印状态+候选速览）
+  wb-model -i                              强制进入交互菜单
   wb-model status                          当前档位 → 槽位 → 实际模型
   wb-model <模型> [--slot 档位] [--dry-run]  切模型（如 gpt-6-luna / global:gpt-6.3-astra / cn:glm-5.4）
   wb-model sonnet <模型>                    只切某档位（sonnet / opus / haiku / small / subagent / default）
@@ -43,7 +47,7 @@ def _wb_bin() -> str:
     return shutil.which("wb") or "wb"
 
 
-def _run(cmd_args: list[str], check_json: bool = False) -> int:
+def _run(cmd_args: list[str]) -> int:
     p = subprocess.run([_wb_bin()] + cmd_args)
     return p.returncode
 
@@ -59,7 +63,6 @@ def _run_json(cmd_args: list[str]):
 
 
 def _credit_num(m: dict):
-    """从倍率字符串（如 'x0.11 credit' / 'x0.11'）取数字；没有返回 None。"""
     raw = str(m.get("credits") or "")
     match = re.search(r"x\s*([0-9]+(?:\.[0-9]+)?)", raw, re.I)
     if match:
@@ -79,11 +82,10 @@ def _fmt_model(m: dict) -> str:
     return f"{mid}({label})"
 
 
-def _menu() -> None:
+def _menu_text() -> None:
     data = _run_json(["models", "--json"]) or {}
     models = [m for m in (data.get("models") or []) if isinstance(m, dict) and m.get("id") and _is_chat_model(m)]
-    free = [m for m in models if _credit_num(m) == 0]
-    free.sort(key=lambda m: str(m.get("id")))
+    free = sorted((m for m in models if _credit_num(m) == 0), key=lambda m: str(m.get("id")))
     print("\n免费模型（x0.00）:")
     print("  " + ("  ".join(_fmt_model(m) for m in free) if free else "（暂无）"))
     for realm, title in (("cn", "国内版便宜付费"), ("global", "国际版便宜付费")):
@@ -103,18 +105,359 @@ def _menu() -> None:
         for i in range(0, len(top), 4):
             print("  " + "  ".join(top[i:i + 4]))
     print("\n更多: wb models --search gpt · wb models --realm global")
+    print(USAGE.rstrip())
+
+
+# ───────────────────────── 交互式二级菜单（纯标准库） ─────────────────────────
+
+
+def _read_key(fd: int) -> str:
+    """读一个按键：返回 'up'/'down'/'left'/'right'/'enter'/'esc'/'back'/'char:<c>'/'ctrl_c'。"""
+    ch = os.read(fd, 1)
+    if ch == b"\x03":
+        return "ctrl_c"
+    if ch in (b"\r", b"\n"):
+        return "enter"
+    if ch == b"\x7f" or ch == b"\x08":
+        return "back"
+    if ch == b"\x1b":
+        r, _, _ = select.select([fd], [], [], 0.05)
+        if not r:
+            return "esc"
+        seq = os.read(fd, 2)
+        if seq == b"[A":
+            return "up"
+        if seq == b"[B":
+            return "down"
+        return "esc"
+    try:
+        s = ch.decode("utf-8")
+    except Exception:
+        return ""
+    return "char:" + s
+
+
+class Menu:
+    """在当前终端原地重绘的菜单；过滤由调用方传 filterable=True 开启。"""
+
+    def __init__(self):
+        self.frame_lines = 0
+
+    def clear_frame(self) -> None:
+        if self.frame_lines:
+            out = f"\x1b[{self.frame_lines}A" if self.frame_lines else ""
+            sys.stdout.write(out + "\r\x1b[K\x1b[J")
+            sys.stdout.flush()
+            self.frame_lines = 0
+
+    def draw(self, header_lines: list[str], items: list[str], idx: int, footer: str, window: int = 10) -> None:
+        self.clear_frame()
+        lines = list(header_lines)
+        total = len(items)
+        if total == 0:
+            lines.append("  （没有匹配项，换个关键词试试）")
+        else:
+            start = max(0, min(idx - window + 1, total - window)) if total > window else 0
+            end = min(start + window, total)
+            for i in range(start, end):
+                text = items[i]
+                if len(text) > 96:
+                    text = text[:93] + "..."
+                if i == idx:
+                    lines.append(f"\x1b[7m ❯ {text} \x1b[0m")
+                else:
+                    lines.append(f"   {text}")
+        lines.append(f"\x1b[2m{footer}\x1b[0m")
+        sys.stdout.write("\n".join(lines) + "\n")
+        sys.stdout.flush()
+        self.frame_lines = len(lines)
+
+    def run_loop(self, render, on_key):
+        """render(state)->(header_lines, items, idx, footer)；on_key(key)->(done, result)。"""
+        import termios
+        import tty
+
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        try:
+            tty.setraw(fd)
+            sys.stdout.write("\x1b[?25l")  # hide cursor
+            sys.stdout.flush()
+            done, result = False, None
+            while not done:
+                h, items, idx, footer = render()
+                self.draw(h, items, idx, footer)
+                key = _read_key(fd)
+                done, result = on_key(key)
+            self.clear_frame()
+            return result
+        finally:
+            sys.stdout.write("\x1b[?25h")  # show cursor
+            sys.stdout.flush()
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+    def choose(self, title: str, options: list[str], breadcrumb: str = "") -> int | None:
+        """简单单选；返回下标，Esc/q 返回 None。"""
+        state = {"idx": 0}
+
+        def render():
+            head = [f"\x1b[1m{title}\x1b[0m"]
+            if breadcrumb:
+                head.append(f"\x1b[2m{breadcrumb}\x1b[0m")
+            return head, options, state["idx"], "↑↓ 移动 · Enter 确认 · q 退出"
+
+        def on_key(key):
+            n = len(options)
+            if key in ("up", "down") and n:
+                state["idx"] = (state["idx"] + (-1 if key == "up" else 1)) % n
+            elif key == "char:j" and n:
+                state["idx"] = (state["idx"] + 1) % n
+            elif key == "char:k" and n:
+                state["idx"] = (state["idx"] - 1) % n
+            elif key == "enter" and n:
+                return True, state["idx"]
+            elif key in ("char:q", "char:Q", "ctrl_c", "esc"):
+                return True, None
+            return False, None
+
+        self.clear_frame()
+        return self.run_loop(render, on_key)
+
+
+class InteractiveApp:
+    def __init__(self):
+        self.menu = Menu()
+
+    def _models(self):
+        data = _run_json(["models", "--json"]) or {}
+        return [
+            m for m in (data.get("models") or [])
+            if isinstance(m, dict) and m.get("id") and _is_chat_model(m)
+        ]
+
+    def pick_model(self, scope_label: str) -> str | None:
+        """二级模型菜单：↑↓ 选择 + 直接打字过滤；返回传给 wb 的模型 id。"""
+        models = self._models()
+        entries = []
+        for m in models:
+            mid = str(m.get("id"))
+            num = _credit_num(m)
+            label = ("免费" if num == 0 else f"x{num:g}") if num is not None else "?"
+            entries.append((mid, f"{mid:<32} {label:<6} {str(m.get('name') or '')[:20]}"))
+        # 免费排前面，其余按倍率
+        def sort_key(e):
+            num = 0.0
+            match = re.search(r"免费", e[1])
+            if match:
+                num = 0.0
+            else:
+                m = re.search(r"x\s*([0-9.]+)", e[1])
+                num = float(m.group(1)) if m else 999.0
+            return (num, e[0])
+        entries.sort(key=sort_key)
+        state = {"idx": 0, "query": "", "dirty": True, "visible": []}
+
+        def visible():
+            if state["dirty"]:
+                q = state["query"].lower()
+                state["visible"] = [e for e in entries if not q or q in e[0].lower() or q in e[1].lower()]
+                state["dirty"] = False
+            return state["visible"]
+
+        def render():
+            vis = visible()
+            state["idx"] = max(0, min(state["idx"], max(0, len(vis) - 1)))
+            items = [e[1] for e in vis]
+            head = [
+                f"\x1b[1m选择模型\x1b[0m  \x1b[2m（{scope_label}）\x1b[0m",
+                f"过滤: \x1b[1m{state['query'] or '（直接输入关键词，如 gpt / deepseek）'}\x1b[0m"
+                + (f"  → {len(vis)} 个" if state["query"] else f"（共 {len(vis)} 个）"),
+            ]
+            return head, items, state["idx"], "↑↓ 选择 · 打字过滤 · Backspace 删字 · Enter 切换 · Esc 返回上一级 · Ctrl-C 退出"
+
+        def on_key(key):
+            vis = visible()
+            n = len(vis)
+            if key == "ctrl_c":
+                return True, "__quit__"
+            if key == "up" and n:
+                state["idx"] = (state["idx"] - 1) % n
+            elif key == "down" and n:
+                state["idx"] = (state["idx"] + 1) % n
+            elif key == "back":
+                if state["query"]:
+                    state["query"] = state["query"][:-1]
+                    state["dirty"] = True
+                else:
+                    return True, None  # 返回上一级
+            elif key == "esc":
+                if state["query"]:
+                    state["query"] = ""
+                    state["dirty"] = True
+                else:
+                    return True, None
+            elif key == "enter" and n:
+                return True, vis[state["idx"]][0]
+            elif key.startswith("char:"):
+                c = key[5:]
+                if c.isprintable():
+                    state["query"] += c
+                    state["idx"] = 0
+                    state["dirty"] = True
+            return False, None
+
+        res = self.menu.run_loop(render, on_key)
+        if res == "__quit__":
+            raise KeyboardInterrupt
+        return res
+
+    def _after_action(self, rc: int) -> bool:
+        """动作结束后短暂停顿看结果，Enter 回菜单，q 退出。"""
+        print(f"\n\x1b[2m（Enter 返回菜单继续切换，q 退出）\x1b[0m", flush=True)
+        import termios
+        import tty
+
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        try:
+            tty.setraw(fd)
+            while True:
+                k = _read_key(fd)
+                if k == "enter":
+                    return True
+                if k in ("char:q", "char:Q", "esc", "ctrl_c"):
+                    return False
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+    def run(self) -> int:
+        import termios
+
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            print("（当前不是交互式终端，打印状态与候选；想进菜单请在终端里运行 wb-model）")
+            _run(["switch", "status"])
+            _menu_text()
+            return 0
+
+        scopes = [
+            ("全部槽位（Sonnet / Opus 一起换）", None),
+            ("只切 Sonnet 档位", "sonnet"),
+            ("只切 Opus 档位", "opus"),
+            ("只切 Haiku 档位", "haiku"),
+            ("恢复国内版默认（清掉全部槽位映射）", "__cn__"),
+            ("切到国际版账号池（模型名不变，自动加 global:）", "__global__"),
+        ]
+        last_rc = 0
+        try:
+            while True:
+                # 顶部显示当前映射
+                st = _run_json(["switch", "status", "--json"]) or {}
+                routes = st.get("routes") or []
+                summary = " · ".join(f"{r['model']}→{r.get('actual', r['model'])}" for r in routes)
+                labels = [s[0] for s in scopes]
+                options = labels + ["退出菜单"]
+                title = f"切换 workbuddy 模型（网关映射，不改 cc-switch）\n\x1b[2m当前: {summary[:110]}\x1b[0m"
+                choice = self.menu.choose(title, options)
+                if choice is None or choice == len(options) - 1:
+                    break
+                label, slot = scopes[choice]
+                if slot == "__cn__":
+                    last_rc = _run(["switch", "cn"])
+                elif slot == "__global__":
+                    last_rc = _run(["switch", "global"])
+                else:
+                    picked = self.pick_model(label)
+                    if not picked:
+                        continue
+                    cmd = ["switch", "use", picked]
+                    if slot:
+                        cmd += ["--slot", slot]
+                    last_rc = _run(cmd)
+                if not self._after_action(last_rc):
+                    break
+        except (KeyboardInterrupt, EOFError):
+            pass
+        print("已退出 wb-model 交互菜单。切换持久生效，可用 wb switch status 查看。")
+        return last_rc if last_rc else 0
+
+
+def _menu_data() -> dict:
+    """给 /wb-model（AskUserQuestion 点选菜单）用的紧凑 JSON：当前槽位 + 预设候选。"""
+    st = _run_json(["switch", "status", "--json"]) or {}
+    routes = []
+    for r in st.get("routes") or []:
+        routes.append({
+            "slot": r.get("model"),
+            "actual": r.get("actual") or r.get("model"),
+            "realm": "国际版" if r.get("effective_realm") == "global" else "国内版",
+        })
+    data = _run_json(["models", "--json"]) or {}
+    models = [m for m in (data.get("models") or []) if isinstance(m, dict) and m.get("id") and _is_chat_model(m)]
+    by_id = {str(m.get("id")): m for m in models}
+    preferred = [
+        ("global:kimi-k3.2-flash", "Kimi K3.2"),
+        ("global:deepseek-v4.1-flash", "DeepSeek V4.1"),
+        ("global:gpt-6-luna", "GPT-6-Luna"),
+        ("cn:deepseek-v4.1-flash", "国内 DeepSeek"),
+    ]
+    presets = []
+
+    def add_preset(target: str, title: str):
+        if any(p["target"] == target for p in presets):
+            return
+        is_g = target.startswith("global:")
+        bare = target[7:] if is_g else (target[3:] if target.startswith("cn:") else target)
+        # /api/models 里国际版 id 带 global: 前缀，必须按完整 id 精确匹配（否则误查国内同名）
+        lookup_key = ("global:" + bare) if is_g else bare
+        m = by_id.get(lookup_key)
+        if m is None:
+            return
+        num = _credit_num(m)
+        free = num == 0
+        short_title = title
+        if free:
+            short_title = f"{title} 免费"[:20]
+        else:
+            short_title = title[:20]
+        credit_s = "免费" if free else (f"倍率 x{num:g}" if num is not None else "倍率以面板为准")
+        realm_s = "国际版" if is_g else "国内版"
+        presets.append({
+            "target": target,
+            "label": short_title,
+            "description": f"{target} · {realm_s} · {credit_s}",
+        })
+
+    for target, title in preferred:
+        if len(presets) >= 4:
+            break
+        add_preset(target, title)
+    if len(presets) < 4:
+        ordered = sorted(models, key=lambda m: (_credit_num(m) if _credit_num(m) is not None else 999, str(m.get("id"))))
+        for m in ordered:
+            if len(presets) >= 4:
+                break
+            mid = str(m.get("id"))
+            target = mid if mid.startswith("global:") else "cn:" + mid
+            add_preset(target, mid[:18])
+    return {"routes": routes, "mode": st.get("mode"), "presets": presets[:4]}
 
 
 def main() -> int:
     args = sys.argv[1:]
+    if args and args[0] == "menu-data":
+        print(json.dumps(_menu_data(), ensure_ascii=False, indent=2))
+        return 0
     if args and args[0] in ("-h", "--help", "help"):
         print(USAGE)
         return 0
+    if args and args[0] in ("-i", "--interactive"):
+        return InteractiveApp().run()
+    if not args and sys.stdin.isatty() and sys.stdout.isatty():
+        return InteractiveApp().run()
     if not args:
-        rc = _run(["switch", "status"])
-        _menu()
-        print("\n" + USAGE.rstrip())
-        return rc
+        _run(["switch", "status"])
+        _menu_text()
+        return 0
     head = args[0].lower()
     if head == "status":
         return _run(["switch", "status"] + args[1:])

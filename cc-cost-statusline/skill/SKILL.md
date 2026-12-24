@@ -5,20 +5,20 @@ description: Install, reconfigure, or troubleshoot the Claude Desktop session st
 
 # cc-cost-statusline
 
-Status-line program for Claude Desktop (`sessionStatusLine` setting) backed by two SQLite DBs plus the local workbuddy-manager API:
+Status-line program for Claude Desktop (`sessionStatusLine` setting) backed by workbuddy-manager's SQLite DB, the local manager API, and optionally cc-switch's DB:
 
-- `~/.cc-switch/cc-switch.db` → request logs, `request_model` → actual `model` mapping, USD fallback
-- workbuddy-manager `manager.db` → real upstream charge (`credit` 积分 / `cost` 人民币), today's totals, `credits_snapshot`
+- workbuddy-manager `manager.db` → real upstream charge (`credit` 积分 / `cost` 人民币), today's totals, `credits_snapshot`, and the real routed model (`request_logs.mapped_model` + `realm`, incl. `global:` routing) + per-realm balances
+- `~/.cc-switch/cc-switch.db` (optional, only when cc-switch is installed) → per-session request rows / `request_model` → actual `model` mapping; without it the line still shows today's totals + balance
 - `~/Library/Application Support/Claude-3p/claude-code-sessions/*/*/<local_sid>.json` → `cliSessionId` mapping
 - `POST http://127.0.0.1:7864/api/accounts/refresh-credits?force=true` → live Tencent credit balance, only when new `request_logs` appeared since the last fetch (5 s cooldown, 10 min fallback refresh)
 
-Output format (one line, actual model without Sonnet alias, spaced punctuation):
+Output format (one line; actual upstream model as routed by the gateway — `global:` prefix and `· 国际`/`· 国内` kept — then today's real spend, then balances split by realm, current realm first; no session segment, no `~` estimate prefix):
 
 ```
-deepseek-v4.1-flash │ 会话 ¥4.28 · 222 积分 │ 今日 ¥4.28 · 222 积分 │ 余 1587 积分
+global:kimi-k3.2-flash │ 今日 ¥4.00 · 45.9 积分 │ 余 国际 350 / 国内 1582 积分
 ```
 
-A new conversation with no proxy request rows prints an empty line (hidden).
+A new conversation with no proxy request rows prints an empty line (hidden). With cc-switch absent (direct connection) today's totals + balance are still shown.
 
 ## Layout
 
@@ -44,6 +44,6 @@ Run a manual check:
 - The app runs the program as the signed-in user with `cwd=/` and minimal `PATH=/usr/bin:/bin:/usr/sbin:/sbin`; the program path and every parent dir must be root-owned and not group/other-writable (hence `/usr/local/bin`). Env vars from the shell are NOT passed through.
 - Output: first non-empty line, max 200 chars, 10 s timeout; only ANSI fg codes 31–36 and 91–96 render color.
 - stdin JSON: `{"session_id","model":{"id","display_name"},"cost":{...}}`; `session_id` is `local_<uuid>` — map via the session metadata file's `cliSessionId`.
-- The app-spawned process cannot read files under `~/Desktop` (SQLite reports `authorization denied`). Keep the manager DB outside Desktop (e.g. `~/Library/Application Support/workbuddy-native-data/manager/manager.db`) and set `wb_db` in `~/.claude/cc-cost-statusline.json`.
-- Live balance refresh uses a cached admin cookie at `~/.claude/cc-cost-statusline.cookie` and state at `~/.claude/cc-cost-statusline.balance.json`; optional config keys `manager_url`, `manager_password`, `usd_cny`, `wb_db`. If manager is down it falls back to the stored snapshot (¥ only, no “估算” wording).
+- The app-spawned process cannot read files under `~/Desktop` / `~/Documents` / `~/Downloads` (TCC; SQLite reports `authorization denied`). Clone the repo under the home directory (e.g. `~/workbuddy-claude-setup`: the script auto-finds `~/workbuddy-claude-setup/workbuddy-native/data/manager/manager.db`, `$WB_NATIVE_DIR/data/manager/manager.db`, `~/Library/Application Support/workbuddy-native-data/manager/manager.db`, `~/workbuddy/data/manager/manager.db`) or set `wb_db` in `~/.claude/cc-cost-statusline.json`.
+- Live balance refresh uses a cached admin cookie at `~/.claude/cc-cost-statusline.cookie` and state at `~/.claude/cc-cost-statusline.balance.json`; optional config keys `manager_url`, `manager_password`, `usd_cny`, `wb_db`, `cc_db`. If manager is down it falls back to the stored snapshot. Per-realm balances map snapshot uid → realm via `request_logs.account` (`昵称(uid8)`) or the account file in `data/workbuddy2api/auths/`; accounts not yet seen default to `cn`.
 - Edits to the configLibrary file need a restart of Claude Desktop.

@@ -10,6 +10,7 @@
 |---|---|
 | `wb status` | 面板、上游、账号、今日/累计用量、密钥 一屏总览 |
 | `wb doctor` | 逐项自检 `[OK ] / [WARN] / [FAIL]`，有 FAIL 时 exit 1 |
+| `wb env [--json]` | 环境自检（只读、绝不自动安装）：macOS / Python 3.11+ / Claude.app / Claude Code CLI / cc-switch / 后端目录 / 二进制架构 / bootstrap / 任务脚本 / 面板运行 / 管理员登录；每项给 `level`（core/optional/client）、`fix` 修复命令、`download` 官方下载地址；核心项全就绪 exit 0 否则 exit 1 |
 | `wb service status \| start \| stop \| restart` | 本地进程控制（调 `workbuddy-native/workbuddy` 脚本） |
 
 ## 账号

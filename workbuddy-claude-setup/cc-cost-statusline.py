@@ -5,7 +5,7 @@
 One colored line above the message box (the desktop app only renders the first
 non-empty line, max 200 visible graphemes, ANSI 31-36 / 91-96 only):
 
-  deepseek-v4.1-flash │ 会话 ¥4.28 · 222 积分 │ 今日 ¥4.28 · 222 积分 │ 余 1587 积分
+  global:kimi-k3.2-flash │ 今日 ¥4.28 · 222 积分 │ 余 国际 350 / 国内 1610 积分
 
 New conversations with no request rows print an empty line (hidden).
 
@@ -54,8 +54,12 @@ def _wb_db():
     for env in (os.environ.get("CC_WB_DB"), _CONF.get("wb_db")):
         if env:
             return os.path.expanduser(env)
-    candidates = [
+    candidates = []
+    if os.environ.get("WB_NATIVE_DIR"):
+        candidates.append(os.path.join(os.path.expanduser(os.environ["WB_NATIVE_DIR"]), "data", "manager", "manager.db"))
+    candidates += [
         os.path.expanduser("~/Library/Application Support/workbuddy-native-data/manager/manager.db"),
+        os.path.expanduser("~/workbuddy-claude-setup/workbuddy-native/data/manager/manager.db"),
         os.path.expanduser("~/workbuddy/data/manager/manager.db"),
     ]
     for c in candidates:
@@ -116,6 +120,25 @@ def fmt_tok(n):
 
 def fmt_pct(hit):
     return ("%.1f" % hit).rstrip("0").rstrip(".")
+
+
+def _uid_realm_file(uid):
+    """新账号还没出现在 request_logs 时，从 auths 凭证文件推 realm（默认 cn）。"""
+    try:
+        auths = os.path.join(os.path.dirname(os.path.dirname(WB_DB)), "workbuddy2api", "auths")
+        for f in glob.glob(os.path.join(auths, "*%s*.json" % str(uid)[:8])):
+            with open(f, encoding="utf-8") as fh:
+                d = json.load(fh)
+            auth = d.get("auth") if isinstance(d.get("auth"), dict) else d
+            r = str(d.get("realm") or auth.get("realm") or "").lower()
+            if r in ("cn", "global"):
+                return r
+            dom = str(d.get("domain") or auth.get("domain") or "").lower()
+            if dom == "workbuddy.ai" or dom.endswith(".workbuddy.ai"):
+                return "global"
+    except Exception:
+        pass
+    return "cn"
 
 
 def ro(db):
@@ -187,12 +210,18 @@ def midnight():
 
 
 def _localize(sess_rows, wrows, since=None):
-    """Pair cc-switch rows with workbuddy panel rows; returns (n, credit, cost)."""
+    """Pair cc-switch rows with workbuddy panel rows; returns (n, credit, cost, has_est).
+
+    When workbuddy has no CNY cost for a row (e.g. kimi-k3.1-pro is not in
+    workbuddy's pricing.json), fall back to cc-switch's total_cost_usd * USD_CNY
+    for that row and mark has_est=True.
+    """
     used = set()
     n = 0
     cred = 0.0
     cost = 0.0
-    for (cts, m, inp, outp, cr, cw, _c) in sess_rows:
+    has_est = False
+    for (cts, m, inp, outp, cr, cw, usd) in sorted(sess_rows, key=lambda r: r[0]):
         if since is not None and cts < since:
             continue
         want_p = int(inp) + int(cr) + int(cw)
@@ -209,9 +238,14 @@ def _localize(sess_rows, wrows, since=None):
             used.add(wr[0])
             n += 1
             cred += float(wr[5] or 0)
-            cost += float(wr[6] or 0)
+            wb_c = wr[6]
+            if wb_c is not None and float(wb_c) > 0:
+                cost += float(wb_c)
+            elif float(usd or 0) > 0:
+                cost += float(usd) * USD_CNY
+                has_est = True
             break
-    return (n, cred, cost) if n else None
+    return (n, cred, cost, has_est) if n else None
 
 
 ERRS = []
@@ -234,6 +268,7 @@ def _refresh_live_credits():
         ).fetchone()
         con.close()
         max_id = int(r[0] or 0) if r else 0
+        max_ts = int(r[1] or 0) if r else 0
     except Exception:
         return
     state = {}
@@ -246,7 +281,11 @@ def _refresh_live_credits():
         pass
     now = time.time()
     last_fetch = float(state.get("fetched_at") or 0)
-    if state.get("max_req_id") == max_id and now - last_fetch < 600:
+    # Tencent settles credits ~30-90s after a request: keep polling every 60s
+    # while recent usage is settling, otherwise fall back to 10min.
+    recent_active = max_ts > 0 and (now - max_ts) < 300
+    ttl = 60 if recent_active else 600
+    if state.get("max_req_id") == max_id and now - last_fetch < ttl:
         return
     if now - last_fetch < 5:
         return
@@ -364,6 +403,7 @@ def main():
     sess_cc = None        # (n, usd, tokens, cache_read)
     sess_rows = []        # (ts, model, in, out, cache_read, cache_creation, usd)
     today_cc = None       # (n, usd)
+    today_rows = []       # (ts, model, in, out, cache_read, cache_creation, usd)
     try:
         con = ro(CC_DB)
         cur = con.cursor()
@@ -406,85 +446,110 @@ def main():
         ).fetchone()
         if r and r[0]:
             today_cc = (int(r[0]), float(r[1] or 0))
+            today_rows = cur.execute(
+                "SELECT created_at, COALESCE(model,''), COALESCE(input_tokens,0),"
+                " COALESCE(output_tokens,0), COALESCE(cache_read_tokens,0),"
+                " COALESCE(cache_creation_tokens,0), COALESCE(CAST(total_cost_usd AS REAL),0)"
+                " FROM proxy_request_logs WHERE app_type='claude' AND created_at>=?",
+                (t0,),
+            ).fetchall()
         con.close()
     except Exception as e:
         ERRS.append("cc:%r" % (e,))
 
     # ---------- workbuddy-manager: real credits / CNY / balance ----------
-    wb_today = None       # (n, credit, cny)
-    wb_sess = None        # (n, credit, cny)
-    wb_turn = None        # (n, credit, cny)
-    balance = None        # (credits, newest_ts)
+    wb_today = None       # (n, credit, cny, has_unpriced)
+    real = None           # (mapped_model, realm, account) — 真正发往上游的模型
+    bal_by_realm = {}     # realm -> credits
     try:
         con = ro(WB_DB)
         cur = con.cursor()
+        wrows_today = cur.execute(
+            "SELECT id, ts, COALESCE(model,''), COALESCE(prompt_tokens,0),"
+            " COALESCE(completion_tokens,0), COALESCE(credit,0), cost"
+            " FROM request_logs WHERE ts>=? AND (COALESCE(prompt_tokens,0)+COALESCE(completion_tokens,0))>0"
+            " ORDER BY ts",
+            (t0,),
+        ).fetchall()
         if sess_rows:
             lo = int(min(r[0] for r in sess_rows)) - 5
-            hi = int(max(r[0] for r in sess_rows)) + 5
-            wrows = cur.execute(
-                "SELECT id, ts, COALESCE(model,''), COALESCE(prompt_tokens,0),"
-                " COALESCE(completion_tokens,0), COALESCE(credit,0), COALESCE(cost,0)"
-                " FROM request_logs WHERE ts BETWEEN ? AND ? ORDER BY ts",
-                (lo, hi),
-            ).fetchall()
-            wb_sess = _localize(sess_rows, wrows)
-            if turn_start:
-                wb_turn = _localize(sess_rows, wrows, since=turn_start - 2)
-        r = cur.execute(
-            "SELECT COUNT(*), COALESCE(SUM(credit),0), COALESCE(SUM(cost),0)"
-            " FROM request_logs WHERE ts>=? AND (COALESCE(prompt_tokens,0)+COALESCE(completion_tokens,0))>0",
-            (t0,),
-        ).fetchone()
-        if r and r[0]:
-            wb_today = (int(r[0]), float(r[1] or 0), float(r[2] or 0))
+            hi = int(max(r[0] for r in sess_rows)) + 30
+            # 本会话最后一次请求：找对应 request_logs 行的 mapped_model（含模型映射 / global: 路由结果）
+            last_s = max(sess_rows, key=lambda r: r[0])
+            row = cur.execute(
+                "SELECT COALESCE(mapped_model,''), COALESCE(realm,''), COALESCE(account,'')"
+                " FROM request_logs WHERE model=? AND ts BETWEEN ? AND ? AND status=200"
+                " ORDER BY ts DESC LIMIT 1",
+                (str(last_s[1]), int(last_s[0]) - 5, hi),
+            ).fetchone()
+            if row:
+                real = row
+            if today_rows and wrows_today:
+                wb_today = _localize(today_rows, wrows_today)
+        if wb_today is None and wrows_today:
+            tot_cr = sum(float(r[5] or 0) for r in wrows_today)
+            tot_c = sum(float(r[6] or 0) for r in wrows_today)
+            has_unpriced = any(r[6] is None or float(r[6] or 0) <= 0 for r in wrows_today)
+            wb_today = (len(wrows_today), tot_cr, tot_c, has_unpriced)
+        # uid 前 8 位 -> realm（由 request_logs 的 account 形如 '昵称(uid8)' 推断）
+        uid_realm = {}
+        for acc, rlm in cur.execute(
+            "SELECT COALESCE(account,''), COALESCE(realm,'') FROM request_logs"
+            " WHERE COALESCE(account,'')<>'' ORDER BY ts DESC LIMIT 500"
+        ).fetchall():
+            if rlm not in ("cn", "global"):
+                continue
+            m = re.search(r"\(([0-9a-fA-F]{8})\)", acc)
+            if m:
+                uid_realm[m.group(1).lower()] = rlm
         r = cur.execute("SELECT value FROM settings WHERE key='credits_snapshot'").fetchone()
         if r and r[0]:
             snap = json.loads(r[0])
             if isinstance(snap, str):
                 snap = json.loads(snap)
             if isinstance(snap, dict):
-                tot = 0.0
-                cnt = 0
-                newest = 0
-                for ent in snap.values():
+                for uid, ent in snap.items():
                     if not isinstance(ent, dict):
                         continue
                     cr = ent.get("credits")
-                    if isinstance(cr, (int, float)):
-                        tot += float(cr)
-                        cnt += 1
-                    at = ent.get("at")
-                    if isinstance(at, (int, float)) and at > newest:
-                        newest = at
-                if cnt:
-                    balance = (tot, newest)
+                    if not isinstance(cr, (int, float)):
+                        continue
+                    rlm = uid_realm.get(str(uid)[:8].lower()) or _uid_realm_file(uid)
+                    bal_by_realm[rlm] = bal_by_realm.get(rlm, 0.0) + float(cr)
         con.close()
     except Exception as e:
         ERRS.append("wb:%r" % (e,))
 
     # ---------- compose ----------
-    actual = model_hint or sess_model or model_display or model_id or "未知模型"
+    cur_realm = ""
+    if real:
+        rm, rr, _ra = real
+        cur_realm = rr if rr in ("cn", "global") else ("global" if str(rm).lower().startswith("global:") else "cn")
+        model_name = str(rm or "").strip()
+        if real[1] == "global":
+            model_name = model_name if model_name.lower().startswith("global:") else "global:" + model_name
+        else:
+            model_name = model_name[3:] if model_name.lower().startswith("cn:") else model_name
+    else:
+        model_name = model_hint or sess_model or model_display or model_id or "未知模型"
+        cur_realm = "global" if str(model_name).lower().startswith("global:") else ""
+
+    tag = {"global": "国际", "cn": "国内"}.get(cur_realm, "")
+    label = model_name + (f" · {tag}" if tag and not model_name.startswith("global:") else "")
 
     # New, unused conversation: show nothing at all.
     if local_sid and not sess_rows and not any(e.startswith("cc:") for e in ERRS):
         print("")
         return
 
-    def p_cny(v):
+    def p_cny(v, est=False):
+        # 用户要求去掉估算前缀 ~
         return col("93", fmt_cny(v))
 
     def p_cr(v):
         return col("92", fmt_credit(v) + " 积分")
 
-    parts = [col("94", actual)]
-
-    # 会话
-    if wb_sess:
-        parts.append("会话 " + p_cny(wb_sess[2]) + " · " + p_cr(wb_sess[1]))
-    elif sess_cc:
-        parts.append("会话 " + p_cny(sess_cc[1] * USD_CNY))
-    else:
-        parts.append("会话 —")
+    parts = [col("94", label)]
 
     # 今日
     if wb_today:
@@ -492,9 +557,11 @@ def main():
     elif today_cc:
         parts.append("今日 " + p_cny(today_cc[1] * USD_CNY))
 
-    # 余额
-    if balance:
-        parts.append("余 " + p_cr(balance[0]))
+    # 余额按版本分开（国内/国际积分不互通）
+    order = (["global", "cn"] if cur_realm == "global" else ["cn", "global"])
+    bal_items = [f"{ {'cn':'国内','global':'国际'}[k] } {fmt_credit(bal_by_realm[k])}" for k in order if k in bal_by_realm]
+    if bal_items:
+        parts.append(col("92", "余 " + " / ".join(bal_items)) + col("92", " 积分"))
 
     line = " │ ".join(parts)
     if dwidth(ANSI_RE.sub("", line)) > MAX_VISIBLE:

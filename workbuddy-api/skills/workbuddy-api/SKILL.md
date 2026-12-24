@@ -18,6 +18,7 @@ description: 排查和配置本机 workbuddy 网关（workbuddy-manager 面板 :
 
 ## 排查顺序（只读优先）
 
+0. **首次部署 / 用户问「怎么帮我装好 Claude、cc-switch、workbuddy」**：跑 `wb env --json`（若还没 `install.sh`，用 `python3 <仓库>/workbuddy-api/cli/wb env --json`）。它只读检查 macOS、Python 3.11+、Claude.app、Claude Code CLI、cc-switch、后端目录、二进制架构、bootstrap、面板运行与管理员登录，并返回每项的 `fix`（安装/修复命令）与 `download`（官方下载地址）。**安装任何软件或改系统设置前必须先征得用户同意**；完整闭环（检查 → 帮装 → 部署后端 → 登录加号建 key → 接 Claude/cc-switch → 教会用户日常用 `/wb-model` 切模型与排查）按仓库根目录 `AGENTS.md` 执行。
 1. `wb status` — 一屏总览（面板 / 上游 / 账号 / 今日用量 / 密钥）。退出码 3 = 面板连不上：
    先 `wb service status`，没起就 `wb service start`（或打开菜单栏 WorkBuddy 应用）。
 2. 有问题再 `wb doctor` — 逐项 `[OK ] / [WARN] / [FAIL]`，有 FAIL 时 exit 1，按提示走。
@@ -70,8 +71,9 @@ wb switch use <模型>                 # 换模型：把槽位映射到指定模
 wb switch use global:gpt-6.3-astra   # 例：全部槽位 → global:gpt-6.3-astra（国际版）
 wb switch use cn:glm-5.4 --slot opus # 只切 Opus 档位（--slot sonnet|opus|haiku|... 或槽位模型名）
 wb switch use global:gpt-6-luna --dry-run   # 只看会改什么
+# 终端里不带参数运行 wb-model 可进方向键交互菜单（打字筛选、Enter 确认、Esc 返回）；wb-model menu-data 输出 JSON 菜单数据
 # 用户也可以直接在 Claude 里输入斜杠命令（已安装，参数同 wb-model 脚本）：
-#   /wb-model                              看当前 + 候选菜单
+#   /wb-model                              弹出点选二级菜单（选档位 → 选模型）
 #   /wb-model gpt-6-luna                   全部槽位换模型
 #   /wb-model sonnet global:gpt-6-luna      只切 Sonnet 档位
 #   /wb-model cn                           恢复国内版默认
@@ -128,7 +130,7 @@ wb tasks checkin-logs [--uid ID] [--days 7]   # 签到记录；checkin-logs clea
 
 ## 写操作纪律
 
-- 只读命令可自由执行：`status` `doctor` `accounts` `accounts show/credits/test` `upstream` `models` `stats` `keys` `keys usage` `model-map` `settings get/list` `switch` / `switch status` / `switch models` `logs ...`
+- 只读命令可自由执行：`status` `doctor` `accounts` `accounts show/credits/test` `upstream` `models` `stats` `keys` `keys usage` `model-map` `settings get/list` `switch` / `switch status` / `switch models` `env` `logs ...`
 - **先向用户说明影响并征得同意，再加 `--yes`**：
   - `wb restart --yes`（重启上游，中断进行中的请求）
   - `wb accounts force-cooling <id> --seconds N --yes`（账号退出轮换）

@@ -12,3 +12,4 @@ workbuddy-native/data/workbuddy2api/data/*
 *.cookie
 *.balance.json
 *.last
+workbuddy-native/data/workbuddy2api/scripts

@@ -14,6 +14,7 @@ import argparse
 import getpass
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -23,7 +24,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 DEFAULT_URL = "http://127.0.0.1:7864"
 EXIT_OK, EXIT_ERR, EXIT_USAGE, EXIT_DOWN = 0, 1, 2, 3
 
@@ -62,9 +63,37 @@ def save_config(cfg: dict) -> None:
     os.replace(tmp, config_path())
 
 
+def _native_candidates(cfg: dict) -> list[str]:
+    out = []
+    if os.environ.get("WB_NATIVE_DIR"):
+        out.append(os.environ["WB_NATIVE_DIR"])
+    if cfg.get("workbuddy_dir"):
+        out.append(str(cfg["workbuddy_dir"]))
+    # wb 位于 <仓库>/workbuddy-api/cli/wb 时，后端就在 <仓库>/workbuddy-native
+    here = os.path.dirname(os.path.realpath(__file__))
+    repo_root = os.path.dirname(os.path.dirname(here))
+    out.append(os.path.join(repo_root, "workbuddy-native"))
+    out.append("~/workbuddy-claude-setup/workbuddy-native")
+    out.append(os.getcwd())
+    out.append(os.path.join(os.getcwd(), "workbuddy-native"))
+    seen = []
+    for p in out:
+        p = os.path.expanduser(p)
+        # 允许把仓库根目录当成 workbuddy_dir 传入
+        if not os.path.isfile(os.path.join(p, "workbuddy")) and os.path.isfile(os.path.join(p, "workbuddy-native", "workbuddy")):
+            p = os.path.join(p, "workbuddy-native")
+        if p not in seen:
+            seen.append(p)
+    return seen
+
+
 def native_dir(cfg: dict | None = None) -> str:
     cfg = cfg if cfg is not None else load_config()
-    return os.path.expanduser(cfg.get("workbuddy_dir") or "~/workbuddy-claude-setup/workbuddy-native")
+    cands = _native_candidates(cfg)
+    for d in cands:
+        if os.path.isfile(os.path.join(d, "workbuddy")):
+            return d
+    return cands[0] if cands else os.path.expanduser("~/workbuddy-claude-setup/workbuddy-native")
 
 
 def resolve_password(cfg: dict):
@@ -2840,8 +2869,150 @@ def add_common(sp):
     sp.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="输出 JSON")
 
 
+# ───────────────────────────── 环境自检（给 agent 引导安装用） ─────────────────────────────
+
+_DL_CLAUDE = "https://claude.com/download"
+_DL_CLAUDE_CODE = "https://docs.anthropic.com/en/docs/claude-code/setup"
+_DL_CCSWITCH = "https://github.com/farion1231/cc-switch/releases/latest"
+
+
+def _app_installed(names: list[str]) -> str | None:
+    for base in ("/Applications", os.path.expanduser("~/Applications")):
+        for n in names:
+            p = os.path.join(base, n)
+            if os.path.exists(p):
+                return p
+    return None
+
+
+def cmd_env(args):
+    """只读环境自检：macOS / Python / Claude / cc-switch / workbuddy 后端 / 面板 / 登录。绝不自动安装。"""
+    cfg = load_config()
+    native = native_dir(cfg)
+    py = sys.executable
+    py_ok = sys.version_info >= (3, 11)
+    for cand in ("/opt/homebrew/bin/python3.12", "/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"):
+        if py_ok:
+            break
+        if os.path.isfile(cand):
+            p = subprocess.run([cand, "-c", "import sys; print('.'.join(map(str, sys.version_info[:2])))"],
+                               capture_output=True, text=True)
+            parts = p.stdout.strip().split(".")
+            if len(parts) >= 2 and parts[0].isdigit() and int(parts[0]) == 3 and int(parts[1]) >= 11:
+                py, py_ok = cand, True
+                break
+    claude_app = _app_installed(["Claude.app"])
+    cc_app = _app_installed(["CC Switch.app"])
+    cc_db = os.path.expanduser("~/.cc-switch/cc-switch.db")
+    arch = "arm64" if os.uname().machine == "arm64" else os.uname().machine
+    go_bin = os.path.join(native, "bin", "workbuddy2api")
+    checks = []
+
+    def add(key, label, ok, detail, fix="", download="", level="core"):
+        checks.append({"key": key, "label": label, "ok": bool(ok), "level": level,
+                       "detail": detail, "fix": fix, "download": download})
+
+    add("macos", "macOS 系统", sys.platform == "darwin", f"{sys.platform} / {arch}",
+        fix="本套件后端脚本仅支持 macOS（Linux/Windows 请自行部署面板与上游后使用 wb --url）")
+    add("python3.11", "Python 3.11+（后端面板依赖）", py_ok, py + ("" if py_ok else "（版本过低）"),
+        fix="brew install python@3.12", download="https://www.python.org/downloads/")
+    add("claude_app", "Claude 桌面端（Claude.app）", bool(claude_app), claude_app or "未在 /Applications 找到 Claude.app",
+        fix="brew install --cask claude", download=_DL_CLAUDE, level="client")
+    claude_cli = shutil.which("claude")
+    add("claude_code_cli", "Claude Code CLI（可选：桌面端已内置）", bool(claude_cli), claude_cli or "未单独安装（Claude 桌面端内置，可不装）",
+        fix="npm install -g @anthropic-ai/claude-code", download=_DL_CLAUDE_CODE, level="optional")
+    add("cc_switch", "cc-switch（可选：多供应商切换；不用它也可直连网关）", bool(cc_app or os.path.exists(cc_db)),
+        (cc_app or cc_db) if (cc_app or os.path.exists(cc_db)) else "未安装 cc-switch",
+        fix="brew install --cask cc-switch", download=_DL_CCSWITCH, level="optional")
+    script = os.path.join(native, "workbuddy")
+    add("native_dir", "workbuddy-native 目录（控制脚本）", os.path.isfile(script), native if os.path.isfile(script) else f"未找到（候选最后落到 {native}）",
+        fix="完整克隆仓库（含 workbuddy-native/），或设置 ~/.config/workbuddy/config.json 的 workbuddy_dir")
+    go_built_ok = os.path.isfile(go_bin) and (arch == "arm64" or _mach_o_arch(go_bin) != "arm64")
+    add("bin_upstream", "上游 workbuddy2api 二进制（匹配当前架构）", go_built_ok,
+        go_bin if go_built_ok else f"{go_bin} 缺失或与 {arch} 不匹配（仓库内置的是 arm64）",
+        fix=f'cd "{native}/app/upstream" && go build -o ../../bin/workbuddy2api ./cmd/server',
+        level="core_go")
+    venv_ok = os.path.isfile(os.path.join(native, ".venv", "bin", "python"))
+    cfg_json_ok = os.path.isfile(os.path.join(native, "data", "workbuddy2api", "config.json"))
+    add("bootstrap", "后端依赖环境 bootstrap.sh（.venv + 上游 config.json）", venv_ok and cfg_json_ok,
+        "已就绪" if (venv_ok and cfg_json_ok) else f".venv 就绪={venv_ok}, config.json 就绪={cfg_json_ok}（需跑 bootstrap.sh）",
+        fix=f'cd "{native}" && ./bootstrap.sh')
+    task_ok = os.path.isfile(os.path.join(native, "data", "workbuddy2api", "scripts", "task_runner.py"))
+    add("task_scripts", "做任务脚本链接（tasks run 用）", task_ok, "已链接 app/upstream/scripts" if task_ok else "未链接 data/workbuddy2api/scripts",
+        fix=f'ln -sfn ../../app/upstream/scripts "{native}/data/workbuddy2api/scripts"  # 或重跑 bootstrap.sh', level="optional")
+
+    panel_url = _args_panel_url(args)
+    health_ok, health_detail = False, panel_url
+    try:
+        Panel(panel_url).get("/api/healthz", auth=False, timeout=5)
+        health_ok = True
+    except PanelDown as e:
+        health_detail = f"{panel_url} 连不上（{e}）"
+    except Exception:
+        health_ok = True  # 有 HTTP 响应说明进程在
+    add("panel", "workbuddy 面板 :7864 运行中", health_ok, health_detail,
+        fix=f'wb service start   # 或 (cd "{native}" && ./workbuddy start)')
+
+    auth_ok, auth_detail = False, "未尝试（面板未起）"
+    init_pw = os.path.join(native, "data", "manager", "initial-admin-password.txt")
+    if health_ok:
+        try:
+            me = build_panel(args).get("/api/me")
+            auth_ok, auth_detail = True, f"已登录 {me.get('username')} ({me.get('role')})"
+        except Exception as e:
+            auth_detail = f"{e}（初始密码文件: {init_pw}）"
+    add("auth", "面板管理员登录态（wb）", auth_ok, auth_detail,
+        fix=f'wb login --password "$(cat "{init_pw}")"', level="core_auth")
+
+    core_keys = ("macos", "python3.11", "native_dir", "bin_upstream", "bootstrap", "panel", "auth")
+    core_ok = all(c["ok"] for c in checks if c["key"] in core_keys)
+    result = {
+        "ok": core_ok,
+        "native_dir": native,
+        "platform": {"os": sys.platform, "arch": arch},
+        "claude_app": claude_app,
+        "cc_switch_app": cc_app,
+        "cc_switch_installed": bool(cc_app or os.path.exists(cc_db)),
+        "checks": checks,
+        "download_urls": {"claude_desktop": _DL_CLAUDE, "claude_code": _DL_CLAUDE_CODE, "cc_switch": _DL_CCSWITCH},
+        "notes": [
+            "本命令只读、绝不自动安装；安装软件前必须先征得用户同意。",
+            "cc_switch 为 optional：不装也能用（Claude 直连 http://127.0.0.1:7864 + wbk_ key），装它方便切换多个供应商。",
+            "Intel/非 arm64 Mac 上仓库内置 arm64 二进制不可用，按 bin_upstream 的 fix 用 Go 重建。",
+        ],
+    }
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return EXIT_OK if core_ok else EXIT_ERR
+    for c in checks:
+        flag = "[OK ]" if c["ok"] else ("[可选]" if c["level"] in ("optional", "client") else "[缺失]")
+        print(f"{flag} {c['label']}: {c['detail']}")
+        if not c["ok"] and (c["fix"] or c["download"]):
+            if c["fix"]:
+                print(f"      安装/修复: {c['fix']}")
+            if c["download"]:
+                print(f"      下载地址: {c['download']}")
+    print("环境核心就绪" if core_ok else "环境核心未就绪：先按上面的 fix 逐项处理（安装软件前先征得用户同意）")
+    return EXIT_OK if core_ok else EXIT_ERR
+
+
+def _mach_o_arch(path: str) -> str:
+    """尽量识别 Mach-O 架构（不识别就返回 ''，交由运行验证）。"""
+    try:
+        p = subprocess.run(["/usr/bin/file", "-b", path], capture_output=True, text=True, timeout=5)
+        s = p.stdout
+        if "arm64" in s:
+            return "arm64"
+        if "x86_64" in s:
+            return "x86_64"
+    except Exception:
+        pass
+    return ""
+
+
 EPILOG = """\
 示例:
+  wb env                         环境自检（Claude / cc-switch / Python / 后端，只读，--json 给 agent）
   wb status                      一屏总览
   wb doctor                      健康自检（有 FAIL 时 exit 1）
   wb accounts                    账号列表
@@ -3306,6 +3477,10 @@ def build_parser():
     s = sub.add_parser("logout", help="清除本地登录 cookie")
     add_common(s)
     s.set_defaults(func=cmd_logout)
+
+    s = sub.add_parser("env", help="环境自检：macOS/Python/Claude/cc-switch/后端/面板登录（只读，--json 给 agent）")
+    add_common(s)
+    s.set_defaults(func=cmd_env)
 
     return p
 

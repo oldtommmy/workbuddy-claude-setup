@@ -52,6 +52,10 @@ stop_upstream() {
 }
 
 cmd_start() {
+  if [ ! -x "$ROOT/.venv/bin/python" ] || [ ! -f "$ROOT/data/workbuddy2api/config.json" ]; then
+    echo "首次启动：先运行 bootstrap.sh 准备依赖与配置 ..."
+    "$ROOT/bootstrap.sh" || { echo "bootstrap.sh 失败"; exit 1; }
+  fi
   start_upstream || exit 1
   start_manager || exit 1
   echo "面板地址: $URL  （账号密码同之前；初始密码见 data/manager/initial-admin-password.txt）"

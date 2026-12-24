@@ -1,12 +1,16 @@
 # cc-cost-statusline
 
-给 **Claude 桌面端** 输入框上方加一行实时费用状态栏：显示「当前实际模型 │ 会话费用与积分 │ 今日费用与积分 │ 积分余额」。
+给 **Claude 桌面端** 输入框上方加一行实时费用状态栏：显示「当前实际路由到的模型 │ 今日费用与积分 │ 各版本积分余额」。
 
 示例（带 ANSI 颜色）：
 
 ```
-deepseek-v4.1-flash │ 会话 ¥4.28 · 222 积分 │ 今日 ¥4.28 · 222 积分 │ 余 1587 积分
+global:kimi-k3.2-flash │ 今日 ¥4.00 · 45.9 积分 │ 余 国际 350 / 国内 1582 积分
 ```
+
+- 模型名来自面板 `request_logs.mapped_model`（真正发往上游的模型，含模型映射 / `global:` 路由结果）；国内模型后面带 `· 国内`。
+- 今日费用是真实扣费（`cost` 人民币 + `credit` 积分），不再加 `~` 估算前缀；已去掉「会话」段。
+- 余额按版本分列（国内 / 国际积分不互通），当前所在版本排在前面。
 
 桌面端限制：只显示第一行、最多 200 字符，只支持 ANSI 31–36 / 91–96 前景色，超时 10 秒。新对话还没有任何请求记录时输出空行，不显示状态栏。
 
@@ -46,9 +50,9 @@ deepseek-v4.1-flash │ 会话 ¥4.28 · 222 积分 │ 今日 ¥4.28 · 222 积
 
 ## 数据来源与实时余额
 
-- `~/.cc-switch/cc-switch.db` 的 `proxy_request_logs`：桌面端传进来的 `local_xxx` 会话 id 先经
-  `~/Library/Application Support/Claude-3p/claude-code-sessions/*/*/local_xxx.json` 映射到 `cliSessionId`；
-  用它查本会话请求、当前模型的 `request_model` → 实际 `model` 映射。
+- `~/.cc-switch/cc-switch.db`（可选，仅在装了 cc-switch 时）：`proxy_request_logs` 里桌面端传进来的 `local_xxx` 会话 id 先经
+  `~/Library/Application Support/Claude-3p/claude-code-sessions/*/*/local_xxx.json` 映射到 `cliSessionId`；用来做本会话归属和 `request_model` 提示。
+  没装 cc-switch（直连 `~/.claude/settings.json` → 网关）也能用：只显示今日合计 + 余额。
 - workbuddy-manager 面板的 `manager.db`（`request_logs` 表）：上游返回的真实扣费 `credit`（积分）和 `cost`（人民币）。
   通过时间戳（±4s）+ prompt/completion token 数把 cc-switch 的每条请求与面板日志一一配对，得到本会话和今日的真实费用。
 - **实时余额**：状态栏渲染时若发现 `request_logs` 有新请求（或距上次查询超过 10 分钟），会调用本机 manager 的
@@ -59,8 +63,8 @@ deepseek-v4.1-flash │ 会话 ¥4.28 · 222 积分 │ 今日 ¥4.28 · 222 积
 ## 需要改的地方
 
 - **workbuddy-manager 数据库路径**：`~/.claude/cc-cost-statusline.json` 的 `wb_db`，也可用环境变量 `CC_WB_DB`。
-  默认候选列表包含 `~/Library/Application Support/workbuddy-native-data/manager/manager.db`、
-  `~/workbuddy/data/manager/manager.db` 等。Claude 桌面端启动的子进程读不到 `~/Desktop`，数据目录不要放在桌面下。
+  默认候选列表包含 `$WB_NATIVE_DIR/data/manager/manager.db`、`~/Library/Application Support/workbuddy-native-data/manager/manager.db`、
+  `~/workbuddy-claude-setup/workbuddy-native/data/manager/manager.db`、`~/workbuddy/data/manager/manager.db`。Claude 桌面端启动的子进程读不到 `~/Desktop`，数据目录不要放在桌面下。
 - **manager 地址 / 管理员密码**：`~/.claude/cc-cost-statusline.json` 可选 `manager_url`（默认 `http://127.0.0.1:7864`）、
   `manager_password`（默认读取 manager 数据目录的 `initial-admin-password.txt`）。
 - **汇率**：`usd_cny`（默认 7.1）。桌面端启动程序时只给最小 PATH，环境变量不会传进去，要长期改请写配置文件。

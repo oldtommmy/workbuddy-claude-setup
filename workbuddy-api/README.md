@@ -29,6 +29,9 @@ wb doctor
 - `~/.local/bin/wb-model` → `cli/wb-model`（`/wb-model` 的参数解析脚本）
 - `~/.claude/commands/wb-model.md` → `commands/wb-model.md`（Claude Code 里的 `/wb-model` 斜杠命令）
 - `~/.claude/skills/workbuddy-api` → `skills/workbuddy-api`
+- 自动识别后端目录并写进 `~/.config/workbuddy/config.json` 的 `workbuddy_dir`（保留已有密码等字段；也可 `./install.sh --native /path/to/workbuddy-native` 指定）
+
+从零部署后端或交给其它 agent 帮用户装机时，按仓库根目录的 [`AGENTS.md`](../AGENTS.md) 走完整闭环（`wb env` 会给出每项缺失组件的安装命令与下载地址）。
 
 卸载：`rm -f ~/.local/bin/wb ~/.local/bin/wb-model ~/.claude/commands/wb-model.md ~/.claude/skills/workbuddy-api`
 
@@ -37,7 +40,7 @@ wb doctor
 在 Claude Code 里直接输入（不点 cc-switch、不开面板）：
 
 ```text
-/wb-model                          看当前实际模型 + 免费/便宜候选菜单
+/wb-model                          弹出点选二级菜单（AskUserQuestion）：先选槽位档位，再选推荐模型
 /wb-model gpt-6-luna               全部槽位切到该模型（裸名自动识别版本）
 /wb-model sonnet global:gpt-6-luna 只切 Sonnet 档位
 /wb-model opus global:minimax-m4   只切 Opus 档位
@@ -46,11 +49,14 @@ wb doctor
 /wb-model status                   只看状态
 ```
 
-本质是把槽位模型名（cc-switch 发来的 `deepseek-v4.1-flash` / `kimi-k3.1-pro`）通过面板模型映射改写，所以 Claude Code 的 `/model` 选择不用动。终端里同样可用 `wb-model <参数>`（与上面参数一致）。
+本质是把槽位模型名（cc-switch 发来的 `deepseek-v4.1-flash` / `kimi-k3.1-pro`）通过面板模型映射改写，所以 Claude Code 的 `/model` 选择不用动。
+
+在**终端**直接运行 `wb-model`（不带参数）会进入类 `/model` 的交互式二级菜单（↑↓ 选择，直接打字筛选如 `gpt`/`kimi`，Enter 进入/确认，Esc 返回上一级，q 退出）；`wb-model menu-data` 输出 JSON（当前映射 + 推荐候选）供脚本/agent 使用；`wb-model <参数>` 与斜杠命令参数一致。
 
 ## 快速上手
 
 ```bash
+wb env                           # 环境自检：macOS/Python/Claude/cc-switch/后端/登录（只读，--json 给 agent，附安装与下载地址）
 wb status                        # 一屏总览
 wb doctor                        # 健康自检（有 FAIL 时 exit 1）
 wb accounts                      # 账号列表

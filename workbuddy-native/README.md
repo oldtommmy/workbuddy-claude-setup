@@ -5,13 +5,15 @@ workbuddy-manager（Web 管理面板）+ workbuddy2api（上游反代网关）�
 
 ## 首次使用（新机器）
 
-要求：macOS Apple Silicon、Python 3.11+（推荐 `brew install python@3.12`）。不需要 Docker。
+要求：macOS（Apple Silicon 直接用内置 arm64 二进制；Intel 会自动用 Go 重建，需 `brew install go`）、Python 3.11+（推荐 `brew install python@3.12`）。不需要 Docker。
+
+> 交给 agent 从零装机 / 想用 `wb` CLI 与 `/wb-model` 换模型：见仓库根目录 [`AGENTS.md`](../AGENTS.md)。一键自检 `wb env`（或 `python3 ../workbuddy-api/cli/wb env`）。
 
 ```bash
 # 1) 解压到非 Desktop 目录（如 ~/coding/tools），不要在 ~/Desktop 下运行
 cd workbuddy-native
-./bootstrap.sh        # 创建 .venv、安装依赖、生成 data/workbuddy2api/config.json（随机 api_key）
-./workbuddy start     # 启动上游(:7863) + 面板(:7864)，等待健康后返回
+./bootstrap.sh        # 幂等：创建 .venv、安装依赖、生成 config.json（随机 api_key）、链接做任务脚本、按需用 Go 重建二进制
+./workbuddy start     # 启动上游(:7863) + 面板(:7864)，等待健康后返回（首次会自动先跑 bootstrap.sh）
 ./workbuddy status    # 进程 PID / RSS / 健康 / 账号数（首次为 0）
 ```
 
@@ -41,7 +43,7 @@ cd workbuddy-native
 ```
 workbuddy-native/
 ├── workbuddy                 # 统一控制脚本（start/stop/restart/status/logs/open/install-agent）
-├── bootstrap.sh              # 新机器首次运行：重建 .venv 并安装依赖
+├── bootstrap.sh              # 新机器首次运行（幂等）：.venv + 依赖 + config.json + scripts 链接 + 按需 Go 编译
 ├── .env                      # 原生模式环境变量（WB2API_MODE=native 等，全部用 $ROOT 解析）
 ├── app/                      # 官方 release v2.12.8（server/ 面板源码 + 已构建 web/out + upstream/ 源码）
 ├── bin/workbuddy2api         # 由 app/upstream 编译的 Go 二进制（CGO_ENABLED=0，arm64）
@@ -79,8 +81,9 @@ tar xzf workbuddy-manager-vX.Y.Z.tar.gz -C app --strip-components=1
 
 ## 与其他组件的衔接
 
-- cc-switch：供应商 `workbuddy` 请求地址 `http://127.0.0.1:7864`（不要带 `/v1`），Sonnet→`deepseek-v4.1-flash`、Opus→`kimi-k3.1-pro`，无需改动。
-- 状态栏：配置 `~/.claude/cc-cost-statusline.json` 的 `wb_db` 指向本目录的 `data/manager/manager.db`（绝对路径，且不要在 `~/Desktop` 下），`manager_url` 默认 `http://127.0.0.1:7864`。脚本会在有新请求时调用本机 manager 拉取实时余额。
+- `wb` CLI / skill（`../workbuddy-api/`）：`bash ../workbuddy-api/install.sh` 后 `wb status` / `wb doctor` / `wb accounts login` / `wb-model`（换模型不用动 cc-switch）；`wb service start|stop|restart|status` 等价于本目录 `./workbuddy`。
+- cc-switch：供应商 `workbuddy` 请求地址 `http://127.0.0.1:7864`（不要带 `/v1`），Sonnet→`deepseek-v4.1-flash`、Opus→`kimi-k3.1-pro`，无需改动（换模型用 `/wb-model`）。不装 cc-switch 也可直连 `~/.claude/settings.json`，见 `AGENTS.md`。
+- 状态栏（`../cc-cost-statusline/`）：脚本默认自动找 `~/workbuddy-claude-setup/workbuddy-native/data/manager/manager.db`、`$WB_NATIVE_DIR/data/manager/manager.db`、`~/workbuddy/data/manager/manager.db`；其它位置在 `~/.claude/cc-cost-statusline.json` 里配 `wb_db`（绝对路径，且不要在 `~/Desktop` 下），`manager_url` 默认 `http://127.0.0.1:7864`。脚本会在有新请求时调用本机 manager 拉取实时余额。
 - 旧 Docker 方案脚本在 `../workbuddy-claude-setup/setup-workbuddy.sh`（可选）。
 
 ## 排查
