@@ -23,7 +23,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 DEFAULT_URL = "http://127.0.0.1:7864"
 EXIT_OK, EXIT_ERR, EXIT_USAGE, EXIT_DOWN = 0, 1, 2, 3
 
@@ -1118,8 +1118,25 @@ _GLOBAL_REGIONS = {
 }
 
 
+def _open_login_url(url: str) -> bool:
+    """用系统默认浏览器打开登录链接；失败返回 False（不影响打印链接与轮询）。"""
+    opener = "open" if sys.platform == "darwin" else ("xdg-open" if os.name == "posix" else None)
+    if not opener:
+        return False
+    try:
+        p = subprocess.run(
+            [opener, url],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        return p.returncode == 0
+    except Exception:
+        return False
+
+
 def cmd_accounts_login(args):
-    """扫码登录：发起 /api/auth/start → 终端二维码 → 轮询 /api/auth/poll 到终态。"""
+    """登录：发起 /api/auth/start → 打印链接（默认自动用浏览器打开）→ 轮询 /api/auth/poll 到终态。"""
     panel = build_panel(args)
     body = {}
     region = (args.region or "").strip().upper() or None
@@ -1146,22 +1163,26 @@ def cmd_accounts_login(args):
         raise ApiError(502, data)
     realm = data.get("realm") or args.realm or "cn"
 
+    want_qr = bool(getattr(args, "qr", False)) and not getattr(args, "no_qr", False)
     if args.json:
         pass
     else:
         if target:
             print(f"重登账号: {target.get('nickname') or '-'} ({target.get('uid')})")
-        print(f"扫码登录（{realm}{' · 地区 ' + region if realm == 'global' and region else ''}）—— 用手机扫码，5 分钟内有效：")
-        if not args.no_qr and sys.stdout.isatty() and auth_url:
+        print(f"登录链接（{realm}{' · 地区 ' + region if realm == 'global' and region else ''}）—— 打开后在页面扫码/登录，5 分钟内有效：")
+        if auth_url:
+            print(auth_url)
+        if want_qr and sys.stdout.isatty() and auth_url:
             try:
                 for line in qr_terminal_lines(auth_url):
                     print(line)
             except Exception as exc:  # 二维码画不出来不影响流程，还有 authUrl
                 print(f"（终端二维码生成失败: {exc}）")
-        if auth_url:
-            print(f"authUrl: {auth_url}")
-        if args.no_qr or not sys.stdout.isatty():
-            print("（终端不是 TTY 或已禁用二维码：请复制 authUrl 扫码/打开）")
+        if not args.no_open and auth_url:
+            if _open_login_url(auth_url):
+                print("已在默认浏览器打开登录页（把链接发给手机扫码也行）")
+            else:
+                print("（自动打开浏览器未成功，请手动打开上面的链接）")
 
     if args.no_wait:
         if args.json:
@@ -1171,7 +1192,7 @@ def cmd_accounts_login(args):
         return EXIT_OK
 
     if not args.json:
-        print("等待扫码…（Ctrl-C 取消）", flush=True)
+        print("等待登录…（Ctrl-C 取消）", flush=True)
     deadline = time.time() + args.timeout
     errs = 0
     last = None
@@ -1211,7 +1232,7 @@ def cmd_accounts_login(args):
                 print(f"  ⚠ 重登后解除禁用未成功: {rv.get('message') or ''}（可试 `wb accounts enable <id>`）")
             return EXIT_OK
         messages = {
-            "expired": "二维码已过期（5 分钟），请重新执行 `wb accounts login`",
+            "expired": "登录链接已过期（5 分钟），请重新执行 `wb accounts login`",
             "invalid": "登录会话已失效，请重新执行 `wb accounts login`",
             "realm_mismatch": f"版本不一致：expected {res.get('expected')} got {res.get('got')}",
             "account_mismatch": (
@@ -1224,7 +1245,7 @@ def cmd_accounts_login(args):
     if args.json:
         print(json.dumps(last or {"status": "timeout"}, ensure_ascii=False))
     else:
-        print(f"✗ 等待超时（{args.timeout} 秒），二维码可能已过期；请重试 `wb accounts login`")
+        print(f"✗ 等待超时（{args.timeout} 秒），登录链接可能已过期；请重试 `wb accounts login`")
     return EXIT_ERR
 
 
@@ -2826,7 +2847,7 @@ EPILOG = """\
   wb accounts                    账号列表
   wb accounts show 2ec9ff86      账号详情（ID = uid 前 8 位）
   wb accounts refresh-credits    刷新积分
-  wb accounts login              扫码添加账号 / wb accounts login --uid <id> 重登
+  wb accounts login              添加账号（给链接并打开浏览器）/ --uid 重登
   wb keys create my-agent --quota-credit 500
   wb model-map set sonnet=deepseek-v4.1-flash
   wb switch global               切到国际版账号 / wb switch cn 切回（改模型映射，不改 cc-switch）
@@ -2924,13 +2945,15 @@ def build_parser():
     add_common(s)
     s.set_defaults(func=cmd_accounts_weight)
 
-    s = asub.add_parser("login", help="扫码登录：添加账号，或 --uid 重登已有账号")
+    s = asub.add_parser("login", help="登录添加账号 / --uid 重登：打印链接并自动用浏览器打开（--qr 才画终端二维码）")
     s.add_argument("--realm", choices=["cn", "global"], help="cn=国内版（默认） global=国际版")
     s.add_argument("--uid", help="要重登的账号（ID / 昵称 / 文件名）")
     s.add_argument("--region", help="国际版地区代码：HK/MO/SG/TH/PH/MY/ID（国际版新号必填）")
-    s.add_argument("--timeout", type=int, default=300, help="等待扫码的秒数（默认 300）")
-    s.add_argument("--no-qr", action="store_true", help="终端不画二维码，只打印 authUrl")
-    s.add_argument("--no-wait", action="store_true", help="只发起登录并打印二维码 / state，不等待")
+    s.add_argument("--timeout", type=int, default=300, help="等待登录完成的秒数（默认 300）")
+    s.add_argument("--no-open", action="store_true", help="只打印登录链接，不自动用浏览器打开")
+    s.add_argument("--qr", action="store_true", help="额外在终端画 ASCII 二维码（默认不画）")
+    s.add_argument("--no-qr", action="store_true", help="兼容参数：不画终端二维码（现在默认就不画）")
+    s.add_argument("--no-wait", action="store_true", help="只发起登录并打印链接 / state，不等待登录结果")
     add_common(s)
     s.set_defaults(func=cmd_accounts_login)
 

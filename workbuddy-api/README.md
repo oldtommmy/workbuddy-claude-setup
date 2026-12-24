@@ -55,7 +55,7 @@ wb status                        # 一屏总览
 wb doctor                        # 健康自检（有 FAIL 时 exit 1）
 wb accounts                      # 账号列表
 wb accounts show 2ec9ff86        # 账号详情（ID = uid 前 8 位）
-wb accounts login                # 扫码添加账号（终端二维码）；--uid <id> 重登
+wb accounts login                # 添加账号：打印登录链接并自动用浏览器打开；--uid <id> 重登
 wb accounts refresh-credits      # 刷新积分（--cached 只用缓存）
 wb keys                          # API Key 列表
 wb keys create my-agent --quota-credit 500
@@ -79,7 +79,7 @@ wb service start                 # 面板没起时启动本地服务
 
 - **排查**：`status` / `doctor` / `accounts` / `accounts show|credits|test` / `upstream` / `models` / `stats` / `logs`（manager|upstream|chat|requests|tasks）
 - **免 GUI 配置**：
-  - 账号：`accounts login`（扫码添加 / 重登，终端二维码，纯 Python 实现无依赖）、`note`、`checkin`、`checkin-all`、`refresh-credits`、`clear-cooling`、`force-cooling`、`disable`、`enable`、`refresh`、`delete`、`export`
+  - 账号：`accounts login`（添加 / 重登，默认打印链接并自动打开浏览器登录页，`--no-open` 只给链接；`--qr` 可额外画终端二维码，纯 Python 无依赖）、`note`、`checkin`、`checkin-all`、`refresh-credits`、`clear-cooling`、`force-cooling`、`disable`、`enable`、`refresh`、`delete`、`export`
   - API Key：`keys`、`keys create|delete|enable|disable|usage|reveal`
   - 模型映射：`model-map get|set|unset`
   - 签到 / 做任务（`tasks`）：总览 `tasks`、任务记录 `tasks logs [collect|clear]`、签到记录 `tasks checkin-logs [clear]`、一键执行 `tasks run preview|claim|full [--wait]`、`tasks status` / `tasks stop`、每日计划 `tasks plan [show|set|run]`、定时领奖 `tasks claim-schedule`、令牌刷新 `tasks refresh-plan` / `tasks refresh-now`、调度归属 `tasks scheduler [keep upstream|panel]`、不参与定时任务 `tasks skip <id>`、`tasks claim-compensation`
@@ -129,7 +129,6 @@ wb service start                 # 面板没起时启动本地服务
 ## 设计备忘
 
 - 面板没有 `/openapi.json`（404），命令按 `workbuddy-native/app/server/routers/*.py` 手写薄封装；其余路由统一走 `wb api`
-- 终端二维码是纯 Python 的 QR 编码器（byte 模式，自动选版本 / 纠错等级 / 掩码），已用 Apple Vision 解码验证
-- `wb accounts login`：`POST /api/auth/start` → 终端画码 → 每 2s `GET /api/auth/poll?state=...` 到终态（success / expired / invalid / account_mismatch / realm_mismatch）
+- `wb accounts login`：`POST /api/auth/start` → 默认打印 `authUrl` 并调 `open`（macOS）/ `xdg-open`（其它系统）用默认浏览器打开，`--no-open` 只给链接，`--json` 不自动打开；加 `--qr` 才在 TTY 里画终端二维码（纯 Python 的 QR 编码器，byte 模式、自动选版本 / 纠错等级 / 掩码，已用 Apple Vision 解码验证）。随后每 2s `GET /api/auth/poll?state=...` 到终态（success / expired / invalid / account_mismatch / realm_mismatch）
 - 输出有 CJK 宽度对齐；`--json` 可放在命令前或后
 - `wb switch`：面板侧没有「当前账号」开关，账号按 realm 分池、由实际发往上游的模型名决定（网关代码 `db.realm_of_model` 按映射后名字判 realm）。所以切换 = 往 `model-map` 写槽位映射：`<槽位> → global:<槽位>`（换账号池）、`<槽位> → <目标模型>`（换模型，国际版带 `global:` 前缀）；`wb switch cn` 删掉槽位映射恢复默认。槽位默认从 cc-switch 的 SQLite 只读探测（指向本面板的 Claude 供应商 env，去掉 `[1m]` 后缀），可用 `wb switch models set` 固化到 config.json；`switch use` 用 `GET /api/model-catalog?realm=...` 校验目标模型并处理重名/相近候选

@@ -18,7 +18,7 @@
 |---|---|
 | `wb accounts` / `wb accounts list` | 账号列表（ID / 昵称 / 状态 / 积分 / 今日签到 / 备注） |
 | `wb accounts show <id>` | 账号详情（到期、上次成功、失败计数、签到、代理…） |
-| `wb accounts login [--realm cn\|global] [--region HK\|MO\|SG\|TH\|PH\|MY\|ID] [--no-qr] [--no-wait] [--timeout 300]` | 扫码添加账号：/api/auth/start → 终端画二维码 → 每 2s 轮询 /api/auth/poll 到终态（`--realm global` 为国际版，新号必须带 `--region`） |
+| `wb accounts login [--realm cn\|global] [--region HK\|MO\|SG\|TH\|PH\|MY\|ID] [--no-open] [--qr] [--no-wait] [--timeout 300]` | 登录添加账号：打印 `authUrl` 并默认自动用浏览器打开（`--no-open` 只给链接不打开，`--json` 也不打开；`--qr` 才额外画终端二维码，`--no-qr` 为兼容保留）；随后每 2s 轮询 /api/auth/poll 到终态（`--realm global` 为国际版，新号必须带 `--region`） |
 | `wb accounts login --uid <id> ...` | 扫码重登已有账号（版本以账号为准） |
 | `wb accounts note <id> [文字...]` | 设置备注（不带文字 = 清除） |
 | `wb accounts credits <id>` | 查询该账号积分 + 到期明细 |
@@ -35,7 +35,7 @@
 | `wb accounts delete <id> --yes` | 删除账号（不可恢复） |
 | `wb accounts export [-o 文件]` | 导出全部账号凭证 zip（`-o -` 写 stdout） |
 
-扫码登录的 poll 状态：`waiting`（继续等）→ `success`（✓ 已写入并重载上游，可带 `revive` 解除禁用结果）/
+登录的 poll 状态：`waiting`（继续等）→ `success`（✓ 已写入并重载上游，可带 `revive` 解除禁用结果）/
 `expired`（5 分钟过期）/ `invalid`（state 失效）/ `realm_mismatch` / `account_mismatch`（扫错号）。
 `--json` 时静默运行，结束时输出 poll 响应 JSON。
 

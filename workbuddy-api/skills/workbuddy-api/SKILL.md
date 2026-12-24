@@ -28,7 +28,7 @@ description: 排查和配置本机 workbuddy 网关（workbuddy-manager 面板 :
 | 401 / 403 | `wb keys` 看 key 是否启用、是否过期（`wb keys usage <id>`）；核对 cc-switch 里填的 key 与前缀 |
 | 429 / 无可用账号 / 很慢 | `wb upstream` 看 connected / healthy / cooling；`wb accounts` 看谁冷却、积分是否为 0；`wb logs requests -n 20` 看最近失败原因（`错误` 列） |
 | 账号冷却 / 熔断 | `wb accounts show <id>`；`wb accounts clear-cooling <id>` 清除（会短暂重启上游） |
-| 账号凭证过期 / 需重登 | `wb accounts show <id>` 显示需重登 → `wb accounts login --uid <id>` 扫码重登（终端出二维码，用户手机扫）；只是 token 快到期可 `wb accounts refresh <id> --yes` |
+| 账号凭证过期 / 需重登 | `wb accounts show <id>` 显示需重登 → `wb accounts login --uid <id>` 重登（打印链接并自动打开浏览器登录页）；只是 token 快到期可 `wb accounts refresh <id> --yes` |
 | 上游未连接 | `wb logs upstream -n 50` 查原因，然后 `wb restart --yes` |
 | 某个账号疑似不可用 | `wb accounts test <id>`（真实探测一次） |
 | 用量统计异常 | `wb doctor` 的「用量统计」项；`wb stats` 看 `用量健康` |
@@ -37,7 +37,7 @@ description: 排查和配置本机 workbuddy 网关（workbuddy-manager 面板 :
 ## 常用免 GUI 配置
 
 ```bash
-wb accounts login                    # 扫码添加账号（终端二维码；--realm global 国际版）
+wb accounts login                    # 添加账号：给登录链接并自动用浏览器打开登录页（--realm global 国际版）
 wb accounts login --realm global --region HK   # 国际版新号（地区必填：HK/MO/SG/TH/PH/MY/ID，否则聊天报 14017）
 wb accounts login --uid 2ec9ff86     # 重登指定账号
 wb accounts note 2ec9ff86 备用号     # 备注（不带文字 = 清除）
@@ -141,7 +141,7 @@ wb tasks checkin-logs [--uid ID] [--days 7]   # 签到记录；checkin-logs clea
   - `wb tasks logs clear --yes` / `wb tasks checkin-logs clear --yes`（清空记录）
   - `wb tasks run claim --wait`（对腾讯发起领奖写入）；`wb tasks run full --confirm` 会伪造活跃上报，**必须用户明确同意**，且先跑 `preview`
 - 无需 `--yes` 但会触发外部调用、短暂重启上游或改变配置：`wb accounts clear-cooling`、`wb accounts refresh-credits`（不带 `--cached` 时强制查腾讯）、`wb accounts checkin-all`、`wb accounts weight`（触发上游重载）、`wb model-map set/unset`、`wb settings set`、`wb switch global|cn` / `wb switch use <模型>`（`--dry-run` 只读；不带则改模型映射：影响所有经网关的裸名请求，先确认用户要切哪个模型/版本）、`wb switch models set|add|remove|reset`（改本地配置）、`wb tasks plan set`、`wb tasks claim-schedule on|off`、`wb tasks refresh-plan on|off`、`wb tasks scheduler keep`、`wb tasks plan run <task>`、`wb tasks refresh-now`、`wb tasks claim-compensation`
-- **`wb accounts login` 是交互操作**：先告诉用户「终端里会出现二维码，请用手机扫」，再执行；不要自己重复轮询。`--no-wait` 只发起不等待。
+- **`wb accounts login` 是交互操作**：默认打印登录链接并自动用默认浏览器打开登录页（不在终端画二维码）。执行前告诉用户「会打开一个登录网页，在页面扫码或用账号登录」；如果只想拿链接（例如要发给手机扫码），用 `wb accounts login --no-open`（或加 `--no-wait` 只发起不等待，把链接给用户，之后不要重复跑新 `login`，每个 state 5 分钟有效）。需要终端二维码时显式加 `--qr`。
 - 不要把 `wbk_` 密钥明文写进回复或日志；`wb keys create` 的明文只给用户看一次。
 - 不要直接改 `manager.db` 或账号 JSON 文件——用 `wb` / `wb api`，冷却计算、上游重载、缓存失效这些副作用都在服务端。
 
