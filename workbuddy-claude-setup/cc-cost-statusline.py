@@ -5,7 +5,12 @@
 One colored line above the message box (the desktop app only renders the first
 non-empty line, max 200 visible graphemes, ANSI 31-36 / 91-96 only):
 
-  global:kimi-k3.2-flash │ 今日 ¥4.28 · 222 积分 │ 余 国际 350 / 国内 1610 积分
+  deepseek-v4.1-flash │ 今日 ¥4.28 │ 本轮 ¥0.03 │ 积分 国内 1610 │ 国际 350
+
+Segments: actual routed model (no global:/cn: prefix), today's real CNY spend,
+this turn's real CNY spend (requests since the latest user prompt), and credit
+balances per realm (国内 always; 国际 only when an international account is
+logged in — otherwise that segment and its separator are omitted).
 
 New conversations with no request rows print an empty line (hidden).
 
@@ -139,6 +144,32 @@ def _uid_realm_file(uid):
     except Exception:
         pass
     return "cn"
+
+
+def _accounts_realms():
+    """已登录账号里有哪些版本（{'cn','global'}）：没有国际版账号就不显示「国际」余额。"""
+    out = set()
+    try:
+        auths = os.path.join(os.path.dirname(os.path.dirname(WB_DB)), "workbuddy2api", "auths")
+        for f in glob.glob(os.path.join(auths, "*.json")):
+            try:
+                with open(f, encoding="utf-8") as fh:
+                    d = json.load(fh)
+            except Exception:
+                continue
+            auth = d.get("auth") if isinstance(d.get("auth"), dict) else d
+            r = str(d.get("realm") or auth.get("realm") or "").lower()
+            if r in ("cn", "global"):
+                out.add(r)
+                continue
+            dom = str(d.get("domain") or auth.get("domain") or "").lower()
+            if dom == "workbuddy.ai" or dom.endswith(".workbuddy.ai"):
+                out.add("global")
+            else:
+                out.add("cn")
+    except Exception:
+        pass
+    return out
 
 
 def ro(db):
@@ -461,6 +492,7 @@ def main():
     wb_today = None       # (n, credit, cny, has_unpriced)
     real = None           # (mapped_model, realm, account) — 真正发往上游的模型
     bal_by_realm = {}     # realm -> credits
+    wrows_today = []      # (id, ts, model, prompt_tokens, completion_tokens, credit, cost)
     try:
         con = ro(WB_DB)
         cur = con.cursor()
@@ -520,22 +552,33 @@ def main():
     except Exception as e:
         ERRS.append("wb:%r" % (e,))
 
+    # ---------- 本轮：最近一次用户提问（turn_start）之后的真实花费 ----------
+    turn_cost = None
+    if turn_start is not None:
+        tt = int(turn_start)
+        if wrows_today:
+            tw = _localize(today_rows, wrows_today, since=tt) if today_rows else None
+            if tw:
+                turn_cost = tw[2]
+            else:
+                turn_cost = sum(float(r[6] or 0) for r in wrows_today if r[1] >= tt)
+        elif today_rows:
+            turn_cost = sum(float(r[6] or 0) * USD_CNY for r in today_rows if r[0] >= tt)
+
     # ---------- compose ----------
-    cur_realm = ""
+    model_name = ""
     if real:
         rm, rr, _ra = real
         cur_realm = rr if rr in ("cn", "global") else ("global" if str(rm).lower().startswith("global:") else "cn")
         model_name = str(rm or "").strip()
-        if real[1] == "global":
-            model_name = model_name if model_name.lower().startswith("global:") else "global:" + model_name
-        else:
-            model_name = model_name[3:] if model_name.lower().startswith("cn:") else model_name
     else:
-        model_name = model_hint or sess_model or model_display or model_id or "未知模型"
-        cur_realm = "global" if str(model_name).lower().startswith("global:") else ""
-
-    tag = {"global": "国际", "cn": "国内"}.get(cur_realm, "")
-    label = model_name + (f" · {tag}" if tag and not model_name.startswith("global:") else "")
+        model_name = str(model_hint or sess_model or model_display or model_id or "未知模型").strip()
+        cur_realm = ""
+    for pre, rlm in (("global:", "global"), ("cn:", "cn")):
+        if model_name.lower().startswith(pre):
+            model_name = model_name[len(pre):]
+            cur_realm = cur_realm or rlm
+            break
 
     # New, unused conversation: show nothing at all.
     if local_sid and not sess_rows and not any(e.startswith("cc:") for e in ERRS):
@@ -546,22 +589,28 @@ def main():
         # 用户要求去掉估算前缀 ~
         return col("93", fmt_cny(v))
 
-    def p_cr(v):
-        return col("92", fmt_credit(v) + " 积分")
-
-    parts = [col("94", label)]
+    parts = [col("94", model_name)]
 
     # 今日
     if wb_today:
-        parts.append("今日 " + p_cny(wb_today[2]) + " · " + p_cr(wb_today[1]))
+        parts.append("今日 " + p_cny(wb_today[2]))
     elif today_cc:
         parts.append("今日 " + p_cny(today_cc[1] * USD_CNY))
 
-    # 余额按版本分开（国内/国际积分不互通）
-    order = (["global", "cn"] if cur_realm == "global" else ["cn", "global"])
-    bal_items = [f"{ {'cn':'国内','global':'国际'}[k] } {fmt_credit(bal_by_realm[k])}" for k in order if k in bal_by_realm]
-    if bal_items:
-        parts.append(col("92", "余 " + " / ".join(bal_items)) + col("92", " 积分"))
+    # 本轮
+    if turn_cost is not None:
+        parts.append("本轮 " + p_cny(turn_cost))
+
+    # 积分（国内 / 国际分开；没登录国际版账号就不显示「国际」及其分隔符）
+    acct_realms = _accounts_realms()
+    realms = acct_realms if acct_realms else set(bal_by_realm.keys())
+    bal = []
+    if "cn" in realms:
+        bal.append(col("92", "国内 " + fmt_credit(bal_by_realm.get("cn", 0))))
+    if "global" in realms:
+        bal.append(col("92", "国际 " + fmt_credit(bal_by_realm.get("global", 0))))
+    if bal:
+        parts.append(col("92", "积分 ") + " │ ".join(bal))
 
     line = " │ ".join(parts)
     if dwidth(ANSI_RE.sub("", line)) > MAX_VISIBLE:

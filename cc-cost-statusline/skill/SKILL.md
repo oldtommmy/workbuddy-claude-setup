@@ -8,17 +8,17 @@ description: Install, reconfigure, or troubleshoot the Claude Desktop session st
 Status-line program for Claude Desktop (`sessionStatusLine` setting) backed by workbuddy-manager's SQLite DB, the local manager API, and optionally cc-switch's DB:
 
 - workbuddy-manager `manager.db` → real upstream charge (`credit` 积分 / `cost` 人民币), today's totals, `credits_snapshot`, and the real routed model (`request_logs.mapped_model` + `realm`, incl. `global:` routing) + per-realm balances
-- `~/.cc-switch/cc-switch.db` (optional, only when cc-switch is installed) → per-session request rows / `request_model` → actual `model` mapping; without it the line still shows today's totals + balance
+- `~/.cc-switch/cc-switch.db` (optional, only when cc-switch is installed) → per-session request rows / `request_model` → actual `model` mapping, USD cost fallback; without it the line still shows today's totals + balance (+ 本轮 from panel rows)
 - `~/Library/Application Support/Claude-3p/claude-code-sessions/*/*/<local_sid>.json` → `cliSessionId` mapping
 - `POST http://127.0.0.1:7864/api/accounts/refresh-credits?force=true` → live Tencent credit balance, only when new `request_logs` appeared since the last fetch (5 s cooldown, 10 min fallback refresh)
 
-Output format (one line; actual upstream model as routed by the gateway — `global:` prefix and `· 国际`/`· 国内` kept — then today's real spend, then balances split by realm, current realm first; no session segment, no `~` estimate prefix):
+Output format (one line): actual upstream model as routed by the gateway (no `global:`/`cn:` prefix, no leading realm tag) │ today's real spend in CNY │ this turn's real spend in CNY (requests since the latest user prompt in the session transcript) │ credit balances: `积分 国内 X`, plus `│ 国际 Y` only when an international account is logged in (otherwise the separator and segment are omitted entirely). No session total segment, no `~` estimate prefix.
 
 ```
-global:kimi-k3.2-flash │ 今日 ¥4.00 · 45.9 积分 │ 余 国际 350 / 国内 1582 积分
+deepseek-v4.1-flash │ 今日 ¥5.16 │ 本轮 ¥0.11 │ 积分 国内 1573 │ 国际 350
 ```
 
-A new conversation with no proxy request rows prints an empty line (hidden). With cc-switch absent (direct connection) today's totals + balance are still shown.
+A new conversation with no proxy request rows prints an empty line (hidden). With cc-switch absent (direct connection) today's totals + balance are still shown, and 本轮 falls back to summing today's rows since the last user prompt.
 
 ## Layout
 

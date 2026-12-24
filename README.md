@@ -40,7 +40,7 @@ wb env                             # 环境自检：Claude / cc-switch / Python 
    python3 configure.py  # 写入 Claude 桌面端顶层 sessionStatusLine 配置
    ```
 
-   重启 Claude Desktop 后生效。状态栏显示：`实际模型 │ 今日 ¥费用 · 积分 │ 余 国内 X / 国际 Y 积分`（不带 `~`，不显示「会话」段）。数据库默认自动找 `~/workbuddy-claude-setup/workbuddy-native/data/manager/manager.db`，其它位置在 `~/.claude/cc-cost-statusline.json` 里配 `wb_db`（不要指向 `~/Desktop`）。
+   重启 Claude Desktop 后生效。状态栏显示：`实际模型 │ 今日 ¥费用 │ 本轮 ¥费用 │ 积分 国内 X │ 国际 Y`（没登录国际版账号时自动隐藏 `│ 国际 Y`；不带 `~`，不显示「会话」段）。数据库默认自动找 `~/workbuddy-claude-setup/workbuddy-native/data/manager/manager.db`，其它位置在 `~/.claude/cc-cost-statusline.json` 里配 `wb_db`（不要指向 `~/Desktop`）。
 
 完整图文教程见 [`workbuddy-claude-setup/PROMPT.md`](workbuddy-claude-setup/PROMPT.md)，状态栏细节见 [`cc-cost-statusline/README.md`](cc-cost-statusline/README.md)。
 

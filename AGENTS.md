@@ -285,7 +285,7 @@ wb accounts refresh-credits          # 刷新积分
 wb accounts note <id> 备用号          # 备注
 wb accounts weight <id> 2            # 同版本多号时调权重（0 恢复默认；会触发上游重载）
 ```
-- 国际版积分和国内版积分**不互通**；状态栏会分开显示 `余 国内 X / 国际 Y 积分`。
+- 国际版积分和国内版积分**不互通**；状态栏会分开显示 `积分 国内 X │ 国际 Y`（没登录国际版账号时不显示国际那段）。
 - 国际版没有签到；国内版可以签到（见下）。
 
 ### 5.4 签到 / 做任务（国内版账号）
@@ -325,8 +325,8 @@ wb upstream            # 上游连接 / 账号健康 / 冷却
 
 ## 6. 可选：安装 Claude 桌面端费用状态栏（cc-cost-statusline）
 
-给 Claude 桌面端输入框上方加一行：`global:kimi-k3.2-flash │ 今日 ¥4.00 · 45.9 积分 │ 余 国际 350 / 国内 1582 积分`
-（依次是：实际调用的模型、今日真实费用与积分、各版本积分余额；新会话还没请求时不显示）。
+给 Claude 桌面端输入框上方加一行：`deepseek-v4.1-flash │ 今日 ¥5.16 │ 本轮 ¥0.11 │ 积分 国内 1573 │ 国际 350`
+（依次是：实际调用的模型、今日真实费用、本轮（最近一次提问之后）真实费用、积分余额——`国内` 始终显示，登录了国际版账号才显示 `│ 国际`；新会话还没请求时不显示）。
 
 - 依赖：macOS + Claude 桌面端（`~/Library/Application Support/Claude-3p/configLibrary/`）；仓库放在非 Desktop/Documents/Downloads 目录。
 - 程序文件及其父目录必须是 **root 所有、组和其他用户不可写**，所以要 `sudo install`：
@@ -339,7 +339,7 @@ python3 configure.py         # 往生效的 configLibrary JSON 顶层写 "sessio
 
 - `install.sh` 需要管理员密码：先 `sudo -n true` 探测；没有免密 sudo 就把上面两行交给用户自己在终端执行（不要卡住等密码）。
 - 然后**重启 Claude 桌面端**。验证：`~/.claude/cc-cost-statusline.last` 的 mtime 会更新，内容是最后一行输出。
-- 数据：`manager.db` 的 `request_logs`（真实积分/费用、`mapped_model`、`realm`、`credits_snapshot`）；若装了 cc-switch，还会只读它的 `proxy_request_logs` 来做「本会话」归属。不装 cc-switch（路 B 直连）也能用：只显示今日合计 + 余额，不按会话拆分。
+- 数据：`manager.db` 的 `request_logs`（真实积分/费用、`mapped_model`、`realm`、`credits_snapshot`）；若装了 cc-switch，还会只读它的 `proxy_request_logs` 来把请求配对成「本轮」费用（最近一次用户提问之后，时间来自 `~/.claude/projects/*/<cli>.jsonl`）。不装 cc-switch（路 B 直连）也能用：本轮直接按面板 `request_logs` 求和。
 - 默认会自动找 `<仓库>/workbuddy-native/data/manager/manager.db`（`~/workbuddy-claude-setup` 或 `WB_NATIVE_DIR`）；不在这些位置时写 `~/.claude/cc-cost-statusline.json`：
   ```json
   {"wb_db": "/abs/path/to/workbuddy-native/data/manager/manager.db", "usd_cny": 7.1, "manager_url": "http://127.0.0.1:7864"}
