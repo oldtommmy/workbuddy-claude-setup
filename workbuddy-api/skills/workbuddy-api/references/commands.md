@@ -18,7 +18,7 @@
 |---|---|
 | `wb accounts` / `wb accounts list` | 账号列表（ID / 昵称 / 状态 / 积分 / 今日签到 / 备注） |
 | `wb accounts show <id>` | 账号详情（到期、上次成功、失败计数、签到、代理…） |
-| `wb accounts login [--realm cn\|global] [--region HK] [--no-qr] [--no-wait] [--timeout 300]` | 扫码添加账号：/api/auth/start → 终端画二维码 → 每 2s 轮询 /api/auth/poll 到终态 |
+| `wb accounts login [--realm cn\|global] [--region HK\|MO\|SG\|TH\|PH\|MY\|ID] [--no-qr] [--no-wait] [--timeout 300]` | 扫码添加账号：/api/auth/start → 终端画二维码 → 每 2s 轮询 /api/auth/poll 到终态（`--realm global` 为国际版，新号必须带 `--region`） |
 | `wb accounts login --uid <id> ...` | 扫码重登已有账号（版本以账号为准） |
 | `wb accounts note <id> [文字...]` | 设置备注（不带文字 = 清除） |
 | `wb accounts credits <id>` | 查询该账号积分 + 到期明细 |
@@ -30,6 +30,7 @@
 | `wb accounts force-cooling <id> [--seconds N] [--until ISO] [--reason R] --yes` | 强制冷却（默认 3600 秒） |
 | `wb accounts disable <id> [--reason R] --yes` | 临时停用（退出转发） |
 | `wb accounts enable <id>` | 重新启用 |
+| `wb accounts weight <id> <0.1–100\|0>` | 设置账号手写权重乘数（`PUT /api/accounts/{file}/weight`；1 = 默认，2 ≈ 2× 抽中概率；`0` = 恢复默认并删除 weight 键；会触发上游重载） |
 | `wb accounts refresh <id> --yes` | 续期 accessToken 并重载上游 |
 | `wb accounts delete <id> --yes` | 删除账号（不可恢复） |
 | `wb accounts export [-o 文件]` | 导出全部账号凭证 zip（`-o -` 写 stdout） |
@@ -37,6 +38,11 @@
 扫码登录的 poll 状态：`waiting`（继续等）→ `success`（✓ 已写入并重载上游，可带 `revive` 解除禁用结果）/
 `expired`（5 分钟过期）/ `invalid`（state 失效）/ `realm_mismatch` / `account_mismatch`（扫错号）。
 `--json` 时静默运行，结束时输出 poll 响应 JSON。
+
+国际版（`--realm global`）：新号必须带 `--region`（可选 `HK` 中国香港 / `MO` 中国澳门 / `SG` 新加坡 / `TH` 泰国 /
+`PH` 菲律宾 / `MY` 马来西亚 / `ID` 印度尼西亚），服务端会在落盘前完成地区注册并领一次性 trial；
+成功后打印 `region_note`（如「地区已提交（HK）；trial 已领取」），未完成注册时聊天会报 14017。
+国际版无签到体系（签到会自动跳过）；`--uid` 重登时版本以账号为准，`--realm` / `--region` 被忽略。
 
 ## API Key
 
@@ -58,6 +64,25 @@
 | `wb model-map unset 别名 [更多...]` | 删除映射 |
 
 例：`wb model-map set sonnet=deepseek-v4.1-flash opus=kimi-k3.1-pro`
+
+## 切换账号 / 版本（`wb switch`）
+
+网关按模型名的版本前缀分池：裸名或 `cn:` → 国内版账号，`global:` → 国际版账号。
+`wb switch` 通过面板模型映射（`/api/settings/model-map`）把裸名改写成 `global:<模型>` 或恢复裸名，**不用改 cc-switch**。
+
+| 命令 | 说明 |
+|---|---|
+| `wb switch` / `wb switch status` | 当前模式（cn / global / mixed）、切换模型、各模型生效版本与映射、各版本账号与积分 |
+| `wb switch global [--models a,b] [--dry-run] [--skip-missing] [--force]` | 切到国际版：`<模型> → global:<模型>`；先校验模型在国际版目录里；已有自定义映射需 `--force` |
+| `wb switch cn [--models a,b] [--dry-run] [--skip-missing] [--force]` | 切回国内版：删除自映射（`<模型> → global:<模型>` / `cn:<模型>`）恢复裸名；自定义映射不动 |
+| `wb switch models` / `show` | 查看参与切换的模型名与来源（`config` / `cc-switch` / `默认`） |
+| `wb switch models set <模型...>` | 写死列表到 `~/.config/workbuddy/config.json` 的 `switch_models` |
+| `wb switch models add <模型...>` / `remove <模型...>` | 增 / 删切换模型（写入 config.json） |
+| `wb switch models reset` | 清除本地 `switch_models`，恢复自动探测（cc-switch → 内置默认） |
+
+- 模型列表来源优先级：config.json `switch_models` → 只读 `~/.cc-switch/cc-switch.db` 中 `ANTHROPIC_BASE_URL` 指向本面板的 Claude 供应商 env（`ANTHROPIC_*MODEL` / `CLAUDE_CODE_SUBAGENT_MODEL`，去掉 `[1m]` 后缀）→ 内置默认 `deepseek-v4.1-flash, kimi-k3.1-pro`。
+- 目标版本目录（`GET /api/model-catalog?realm=...`）里没有的模型：默认报错不写入，`--skip-missing` 跳过。
+- 切换是网关级（影响所有发裸名的客户端）；单次请求仍可显式用 `cn:` / `global:` 前缀覆盖。
 
 ## 设置项
 
@@ -139,7 +164,7 @@ wb api <METHOD> <PATH> [--body JSON|@file] [--timeout N]
 
 常用路由（完整见面板源码 `app/server/routers/*.py`）：
 
-- 账号：`GET /api/accounts`、`POST /api/accounts/{file}/{checkin|test|refresh|clear-cooling|force-cooling|disabled}`、`PUT /api/accounts/{file}/note`、`DELETE /api/accounts/{file}`、`POST /api/auth/start`、`GET /api/auth/poll?state=...`
+- 账号：`GET /api/accounts`、`POST /api/accounts/{file}/{checkin|test|refresh|clear-cooling|force-cooling|disabled}`、`PUT /api/accounts/{file}/note`、`PUT /api/accounts/{file}/weight`、`DELETE /api/accounts/{file}`、`POST /api/auth/start`、`GET /api/auth/poll?state=...`
 - Key：`GET/POST /api/keys`、`PATCH/DELETE /api/keys/{id}`、`GET /api/keys/{id}/usage`、`POST /api/keys/{id}/reveal`
 - 设置：`GET /api/settings/*`、`GET/PUT /api/proxy-routes`、`GET /api/proxies`、`GET/POST /api/upstreams`、`GET/POST /api/users`、`GET/POST /api/tokens`
 - 统计：`GET /api/stats/{summary,daily,hourly,credits,by-model,by-account,by-key,realtime}`

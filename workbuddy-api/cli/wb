@@ -23,7 +23,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 DEFAULT_URL = "http://127.0.0.1:7864"
 EXIT_OK, EXIT_ERR, EXIT_USAGE, EXIT_DOWN = 0, 1, 2, 3
 
@@ -1091,14 +1091,50 @@ def cmd_accounts_enable(args):
     return _set_disabled(args, False)
 
 
+def cmd_accounts_weight(args):
+    """设置账号手写权重乘数（PUT /api/accounts/<file>/weight）：0 = 恢复默认，0.1–100 为乘数。"""
+    panel = build_panel(args)
+    a = find_account(panel, args.ident)
+    w = float(args.weight)
+    if w != 0 and not (0.1 <= w <= 100.0):
+        raise UserError("权重需在 0.1 与 100 之间（0 = 恢复默认 1.0）")
+    data = panel.put(f"/api/accounts/{urllib.parse.quote(a['file'])}/weight", body={"weight": w}, timeout=60)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    who = f"{a.get('nickname') or '-'}（{str(a.get('uid') or '')[:8]}）"
+    if w == 0:
+        print(f"✓ {who} 已恢复默认权重（1.0，从账号文件删除 weight 键）")
+    else:
+        print(f"✓ {who} 权重设为 {w:g}（乘数：1 = 默认，2 ≈ 2× 抽中概率；范围 0.1–100）")
+    if data.get("reload_triggered"):
+        print("  上游正在重载，稍后生效")
+    return EXIT_OK
+
+
+_GLOBAL_REGIONS = {
+    "HK": "中国香港", "MO": "中国澳门", "SG": "新加坡", "TH": "泰国",
+    "PH": "菲律宾", "MY": "马来西亚", "ID": "印度尼西亚",
+}
+
+
 def cmd_accounts_login(args):
     """扫码登录：发起 /api/auth/start → 终端二维码 → 轮询 /api/auth/poll 到终态。"""
     panel = build_panel(args)
     body = {}
+    region = (args.region or "").strip().upper() or None
+    if region and region not in _GLOBAL_REGIONS:
+        opts = " ".join(f"{c}={n}" for c, n in _GLOBAL_REGIONS.items())
+        raise UserError(f"不支持的国际版地区 {args.region!r}（可选：{opts}）")
     if args.realm:
         body["realm"] = args.realm
-    if args.region:
-        body["region"] = args.region
+    if region:
+        body["region"] = region
+    if args.realm == "global" and not args.uid and not region:
+        raise UserError(
+            "国际版新号必须用 --region 指定地区注册（" + "/".join(_GLOBAL_REGIONS)
+            + "），如 --region HK；否则登录后聊天会报 14017"
+        )
     target = None
     if args.uid:
         target = find_account(panel, args.uid)
@@ -1115,7 +1151,7 @@ def cmd_accounts_login(args):
     else:
         if target:
             print(f"重登账号: {target.get('nickname') or '-'} ({target.get('uid')})")
-        print(f"扫码登录（{realm}）—— 用手机扫码，5 分钟内有效：")
+        print(f"扫码登录（{realm}{' · 地区 ' + region if realm == 'global' and region else ''}）—— 用手机扫码，5 分钟内有效：")
         if not args.no_qr and sys.stdout.isatty() and auth_url:
             try:
                 for line in qr_terminal_lines(auth_url):
@@ -1144,8 +1180,8 @@ def cmd_accounts_login(args):
         params = {"state": state}
         if args.realm:
             params["realm"] = args.realm
-        if args.region:
-            params["region"] = args.region
+        if region:
+            params["region"] = region
         try:
             res = panel.get("/api/auth/poll", params=params, timeout=30)
             errs = 0
@@ -1167,6 +1203,9 @@ def cmd_accounts_login(args):
             print(f"✓ 登录成功: {who}（{res.get('uid')}）{extra}")
             if res.get("updated"):
                 print("  （已更新该账号的凭证）")
+            rn = res.get("region_note")
+            if rn:
+                print(f"  地区注册: {rn}")
             rv = res.get("revive")
             if isinstance(rv, dict) and rv.get("ok") is False:
                 print(f"  ⚠ 重登后解除禁用未成功: {rv.get('message') or ''}（可试 `wb accounts enable <id>`）")
@@ -1516,6 +1555,395 @@ def cmd_settings_set(args):
     panel = build_panel(args)
     data = panel.request(entry[1], entry[2], body=body, timeout=60)
     print(json.dumps(data, ensure_ascii=False, indent=2) if data is not None else "null")
+    return EXIT_OK
+
+
+# ───────────────────────────── 账号切换（国内版 / 国际版开关） ─────────────────────────────
+#
+# 网关没有「当前账号」开关：账号按 realm 分池，模型名带 global: 前缀走国际版池、裸名走国内版池。
+# cc-switch 发的是裸模型名，所以这里用面板「模型映射」（/api/settings/model-map）把裸名
+# 改写成 global:<模型> 或恢复裸名，实现不动 cc-switch 的一键切换。
+
+SWITCH_DEFAULT_MODELS = ("deepseek-v4.1-flash", "kimi-k3.1-pro")
+_SWITCH_ENV_KEYS = (
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "ANTHROPIC_SMALL_FAST_MODEL",
+    "CLAUDE_CODE_SUBAGENT_MODEL",
+)
+
+
+def _strip_ctx_suffix(name: str) -> str:
+    """去掉 cc-switch / Claude Code 的上下文后缀（如 `[1m]`）。"""
+    s = str(name or "").strip()
+    if s.endswith("]") and "[" in s:
+        base = s[: s.rindex("[")].strip()
+        if base:
+            return base
+    return s
+
+
+def _split_model_names(values) -> list[str]:
+    """把 `a,b` / 多个参数 / 带版本前缀的名字 归一成裸模型名列表（去重保序）。"""
+    out: list[str] = []
+    for raw in values or []:
+        for piece in str(raw).replace("，", ",").split(","):
+            name = _strip_ctx_suffix(piece)
+            low = name.lower()
+            if low.startswith("global:"):
+                name = name[7:].strip()
+            elif low.startswith("cn:"):
+                name = name[3:].strip()
+            if name and name not in out:
+                out.append(name)
+    return out
+
+
+def _args_panel_url(args) -> str:
+    cfg = load_config()
+    return getattr(args, "url", None) or os.environ.get("WB_MANAGER_URL") or cfg.get("url") or DEFAULT_URL
+
+
+def _same_panel_url(a: str, b: str) -> bool:
+    def norm(u):
+        p = urllib.parse.urlsplit((u or "").strip())
+        host = (p.hostname or "").lower()
+        if host == "localhost":
+            host = "127.0.0.1"
+        port = p.port or (443 if p.scheme == "https" else 80)
+        return host, port
+
+    try:
+        ha, hb = norm(a), norm(b)
+        return bool(ha[0]) and ha == hb
+    except Exception:
+        return False
+
+
+def _switch_models_from_ccswitch(panel_url: str):
+    """只读 cc-switch 的数据库，找出指向本面板的 Claude 供应商，收集它实际发送的模型名。"""
+    path = os.path.expanduser("~/.cc-switch/cc-switch.db")
+    if not os.path.isfile(path):
+        return None
+    try:
+        import sqlite3
+
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            rows = con.execute("SELECT settings_config FROM providers WHERE app_type='claude'").fetchall()
+        finally:
+            con.close()
+    except Exception:
+        return None
+    names: list[str] = []
+    for (raw,) in rows:
+        try:
+            sc = json.loads(raw or "{}")
+        except Exception:
+            continue
+        env = sc.get("env") if isinstance(sc, dict) else None
+        if not isinstance(env, dict):
+            continue
+        if not _same_panel_url(str(env.get("ANTHROPIC_BASE_URL") or ""), panel_url):
+            continue
+        for key in _SWITCH_ENV_KEYS:
+            name = _strip_ctx_suffix(str(env.get(key) or ""))
+            if name and name not in names:
+                names.append(name)
+    return names or None
+
+
+def _switch_models(panel_url: str):
+    """返回 (模型列表, 来源)：config.json 的 switch_models → cc-switch 自动探测 → 内置默认。"""
+    cfg = load_config()
+    raw = cfg.get("switch_models")
+    configured = _split_model_names(raw if isinstance(raw, list) else [])
+    if configured:
+        return configured, "config"
+    detected = _switch_models_from_ccswitch(panel_url)
+    if detected:
+        return detected, "cc-switch"
+    return list(SWITCH_DEFAULT_MODELS), "默认"
+
+
+def _model_realm(name: str) -> tuple[str, str]:
+    raw = str(name or "").strip()
+    low = raw.lower()
+    if low.startswith("global:"):
+        return "global", raw[7:].strip()
+    if low.startswith("cn:"):
+        return "cn", raw[3:].strip()
+    return "cn", raw
+
+
+def _catalog_ids(panel: Panel, realm: str):
+    """目标版本的模型目录 id 集合；目录取不到时返回 None（不做可用性拦截）。"""
+    try:
+        data = panel.get("/api/model-catalog", params={"realm": realm}, timeout=40) or {}
+    except (ApiError, PanelDown):
+        return None
+    ids = {str(m.get("id")) for m in (data.get("models") or []) if isinstance(m, dict) and m.get("id")}
+    return ids or None
+
+
+def _switch_accounts(panel: Panel) -> dict:
+    out = {"cn": [], "global": []}
+    try:
+        data = panel.get("/api/accounts") or {}
+    except (ApiError, PanelDown):
+        return out
+    for a in data.get("accounts") or []:
+        realm = a.get("realm") if a.get("realm") in out else "cn"
+        out[realm].append({
+            "uid": a.get("uid"),
+            "nickname": a.get("nickname") or "",
+            "credits": a.get("credits", 0),
+            "disabled": bool(a.get("disabled")),
+            "weight": a.get("weight", 0),
+        })
+    return out
+
+
+def _switch_routes(mapping: dict, models: list[str]) -> list[dict]:
+    routes = []
+    fallback = mapping.get("*") if isinstance(mapping, dict) else None
+    for m in models:
+        tgt = mapping.get(m)
+        via = "mapping"
+        if tgt is None and fallback:
+            tgt, via = fallback, "fallback"
+        if tgt is None:
+            routes.append({"model": m, "effective_realm": "cn", "mapped_to": None, "via": "bare"})
+            continue
+        tgt = str(tgt)
+        realm, _bare = _model_realm(tgt)
+        self_map = tgt in (f"cn:{m}", f"global:{m}")
+        routes.append({
+            "model": m,
+            "effective_realm": realm,
+            "mapped_to": tgt,
+            "via": via if self_map else "custom",
+        })
+    return routes
+
+
+def cmd_switch_status(args):
+    panel = build_panel(args)
+    mapping = panel.get("/api/settings/model-map") or {}
+    models, source = _switch_models(panel.base)
+    routes = _switch_routes(mapping, models)
+    realms = {r["effective_realm"] for r in routes}
+    mode = "mixed" if len(realms) > 1 else (next(iter(realms)) if realms else "cn")
+    accounts = _switch_accounts(panel)
+    if args.json:
+        print(json.dumps({
+            "mode": mode,
+            "models": models,
+            "models_source": source,
+            "routes": routes,
+            "accounts": accounts,
+            "model_map": mapping,
+        }, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    label = {"cn": "国内版（cn）", "global": "国际版（global）", "mixed": "混合（按模型不同）"}.get(mode, mode)
+    print(f"当前模式  {label}")
+    print(f"切换模型  {', '.join(models)}（来源: {source}）")
+    rows = []
+    for r in routes:
+        if r["via"] == "bare":
+            detail = "裸名 → 国内版（默认）"
+        elif r["via"] == "custom":
+            detail = f"自定义映射 → {r['mapped_to']}"
+        elif r["via"] == "fallback":
+            detail = f"兜底映射 → {r['mapped_to']}"
+        else:
+            detail = f"→ {r['mapped_to']}"
+        rows.append([r["model"], "国际版" if r["effective_realm"] == "global" else "国内版", detail])
+    print_table(["模型", "走哪个版本", "映射"], rows)
+    for realm, title in (("cn", "国内版账号"), ("global", "国际版账号")):
+        accs = accounts.get(realm) or []
+        if not accs:
+            print(f"{title}  （无）")
+            continue
+        desc = " · ".join(
+            f"{a['nickname'] or str(a['uid'])[:8]}（{str(a['uid'])[:8]}）{a['credits']} 积分"
+            + (" [停用]" if a.get("disabled") else "")
+            + (f" [权重 {a['weight']:g}]" if a.get("weight") else "")
+            for a in accs
+        )
+        print(f"{title}  {desc}")
+    print("切换: wb switch global（国际版） · wb switch cn（国内版） · 模型列表: wb switch models")
+    return EXIT_OK
+
+
+def _switch_realm(args, realm: str):
+    panel = build_panel(args)
+    models, source = _switch_models(panel.base)
+    override = _split_model_names(getattr(args, "models", None) or [])
+    if override:
+        models = override
+    if not models:
+        raise UserError("切换模型列表为空：wb switch models set <模型...>")
+    cur = dict(panel.get("/api/settings/model-map") or {})
+    cat = _catalog_ids(panel, realm)
+    skip_missing = bool(getattr(args, "skip_missing", False))
+    force = bool(getattr(args, "force", False))
+    missing: list[str] = []
+    skipped: list[str] = []
+    conflicts: list[tuple[str, str]] = []
+    changes: dict[str, object] = {}
+    unchanged: list[str] = []
+    realm_label = "国际版" if realm == "global" else "国内版"
+    for m in models:
+        if cat is not None and m not in cat:
+            missing.append(m)
+            if skip_missing:
+                skipped.append(m)
+            continue
+        existing = cur.get(m)
+        if realm == "global":
+            target: object = f"global:{m}"
+            if existing == target:
+                unchanged.append(m)
+                continue
+            if existing is not None and not force:
+                conflicts.append((m, str(existing)))
+                continue
+            changes[m] = target
+        else:
+            # 国内版是裸名默认：去掉自映射即可；自定义映射不动（除非 --force）
+            if existing is None:
+                unchanged.append(m)
+                continue
+            if existing in (f"global:{m}", f"cn:{m}"):
+                changes[m] = None
+                continue
+            if not force:
+                conflicts.append((m, str(existing)))
+                continue
+            changes[m] = None
+    if missing and not skip_missing:
+        raise UserError(
+            f"这些模型不在{realm_label}模型目录里: {', '.join(missing)}"
+            "（用 --skip-missing 跳过，或 wb switch models 调整列表）"
+        )
+    if conflicts:
+        detail = "；".join(f"{m} 已有自定义映射 → {v}" for m, v in conflicts)
+        raise UserError(f"{detail}。加 --force 覆盖，或先 wb model-map unset <模型>")
+    newmap = dict(cur)
+    for m, v in changes.items():
+        if v is None:
+            newmap.pop(m, None)
+        else:
+            newmap[m] = v
+    dry = bool(getattr(args, "dry_run", False))
+    if changes and not dry:
+        newmap = panel.post("/api/settings/model-map", body=newmap) or newmap
+    if args.json:
+        print(json.dumps({
+            "realm": realm,
+            "models": models,
+            "models_source": source,
+            "dry_run": dry,
+            "changes": changes,
+            "unchanged": unchanged,
+            "skipped_missing": skipped,
+            "model_map": newmap,
+        }, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    if not changes:
+        print(f"已经是{realm_label}模式，无需改动（{', '.join(models)}）")
+    else:
+        for m in models:
+            if m in changes:
+                v = changes[m]
+                print(f"✓ {m} → 恢复裸名（{realm_label}）" if v is None else f"✓ {m} → {v}")
+            elif m in skipped:
+                print(f"- {m} 跳过（{realm_label}目录里没有）")
+            elif m in unchanged:
+                print(f"· {m} 已是{realm_label}")
+        print(f"已切到{realm_label}{'（dry-run，未写入）' if dry else ''} · 查看: wb switch status")
+        if realm == "global":
+            print("  提示: 只看/改切换列表用 wb switch models；切回国内版用 wb switch cn")
+    return EXIT_OK
+
+
+def cmd_switch_global(args):
+    return _switch_realm(args, "global")
+
+
+def cmd_switch_cn(args):
+    return _switch_realm(args, "cn")
+
+
+def _save_switch_models(models: list[str]) -> None:
+    cfg = load_config()
+    if models:
+        cfg["switch_models"] = models
+    else:
+        cfg.pop("switch_models", None)
+    save_config(cfg)
+
+
+def cmd_switch_models_show(args):
+    models, source = _switch_models(_args_panel_url(args))
+    if args.json:
+        print(json.dumps({"models": models, "source": source}, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    print(f"切换模型（来源: {source}）: {', '.join(models)}")
+    print("设置: wb switch models set <模型...> · add <模型...> · remove <模型...> · reset（恢复自动探测）")
+    return EXIT_OK
+
+
+def cmd_switch_models_set(args):
+    models = _split_model_names(args.models)
+    if not models:
+        raise UserError("至少给一个模型名，例如: wb switch models set deepseek-v4.1-flash kimi-k3.1-pro")
+    _save_switch_models(models)
+    if args.json:
+        print(json.dumps({"models": models, "source": "config"}, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    print(f"✓ 切换模型已保存到 config.json: {', '.join(models)}")
+    return EXIT_OK
+
+
+def cmd_switch_models_add(args):
+    cur, _source = _switch_models(_args_panel_url(args))
+    add = _split_model_names(args.models)
+    models = cur + [m for m in add if m not in cur]
+    _save_switch_models(models)
+    if args.json:
+        print(json.dumps({"models": models, "source": "config"}, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    added = [m for m in add if m not in cur]
+    print(f"✓ 已添加: {', '.join(added) if added else '（无新增）'} · 当前: {', '.join(models)}")
+    return EXIT_OK
+
+
+def cmd_switch_models_remove(args):
+    cur, _source = _switch_models(_args_panel_url(args))
+    drop = set(_split_model_names(args.models))
+    models = [m for m in cur if m not in drop]
+    if not models:
+        raise UserError("不能把切换模型删空；要恢复自动探测请用 wb switch models reset")
+    _save_switch_models(models)
+    if args.json:
+        print(json.dumps({"models": models, "source": "config"}, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    removed = [m for m in cur if m in drop]
+    print(f"✓ 已移除: {', '.join(removed) if removed else '（无匹配）'} · 当前: {', '.join(models)}")
+    return EXIT_OK
+
+
+def cmd_switch_models_reset(args):
+    _save_switch_models([])
+    models, source = _switch_models(_args_panel_url(args))
+    if args.json:
+        print(json.dumps({"models": models, "source": source}, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    print(f"✓ 已清除本地设置，恢复自动（来源: {source}）: {', '.join(models)}")
     return EXIT_OK
 
 
@@ -2197,6 +2625,8 @@ EPILOG = """\
   wb accounts login              扫码添加账号 / wb accounts login --uid <id> 重登
   wb keys create my-agent --quota-credit 500
   wb model-map set sonnet=deepseek-v4.1-flash
+  wb switch global               切到国际版账号 / wb switch cn 切回（改模型映射，不改 cc-switch）
+  wb switch status               当前模式与切换模型
   wb logs requests -n 20         最近请求日志
   wb settings list               可读写的设置项
   wb api GET /api/stats/by-model 透传任意接口
@@ -2282,10 +2712,16 @@ def build_parser():
     add_common(s)
     s.set_defaults(func=cmd_accounts_enable)
 
+    s = asub.add_parser("weight", help="设置账号权重乘数（0.1–100；0 = 恢复默认 1.0）")
+    s.add_argument("ident", help="ID（uid 前 8 位）/ 昵称 / 文件名")
+    s.add_argument("weight", type=float, help="乘数 0.1–100（1 = 默认，2 ≈ 2× 抽中概率）；0 = 恢复默认")
+    add_common(s)
+    s.set_defaults(func=cmd_accounts_weight)
+
     s = asub.add_parser("login", help="扫码登录：添加账号，或 --uid 重登已有账号")
     s.add_argument("--realm", choices=["cn", "global"], help="cn=国内版（默认） global=国际版")
     s.add_argument("--uid", help="要重登的账号（ID / 昵称 / 文件名）")
-    s.add_argument("--region", help="国际版地区代码（如 HK）")
+    s.add_argument("--region", help="国际版地区代码：HK/MO/SG/TH/PH/MY/ID（国际版新号必填）")
     s.add_argument("--timeout", type=int, default=300, help="等待扫码的秒数（默认 300）")
     s.add_argument("--no-qr", action="store_true", help="终端不画二维码，只打印 authUrl")
     s.add_argument("--no-wait", action="store_true", help="只发起登录并打印二维码 / state，不等待")
@@ -2414,6 +2850,60 @@ def build_parser():
     s.add_argument("value")
     add_common(s)
     s.set_defaults(func=cmd_settings_set)
+
+    # switch（账号版本开关：靠模型映射切换 国内版 / 国际版，不改 cc-switch）
+    sw = sub.add_parser("switch", help="切换账号版本：status / global / cn / models（靠模型映射，不改 cc-switch）")
+    add_common(sw)
+    sw.set_defaults(func=cmd_switch_status)
+    wsub = sw.add_subparsers(dest="sub", metavar="<subcommand>")
+
+    s = wsub.add_parser("status", help="查看当前模式与切换模型（默认）")
+    add_common(s)
+    s.set_defaults(func=cmd_switch_status)
+
+    s = wsub.add_parser("global", help="切到国际版账号（裸名 → global:<模型>）")
+    s.add_argument("--models", action="append", help="临时覆盖切换模型（逗号分隔，可多次）")
+    s.add_argument("--dry-run", action="store_true", help="只看会改什么，不写入")
+    s.add_argument("--skip-missing", action="store_true", help="国际版没有的模型跳过而不是报错")
+    s.add_argument("--force", action="store_true", help="覆盖已有的自定义映射")
+    add_common(s)
+    s.set_defaults(func=cmd_switch_global)
+
+    s = wsub.add_parser("cn", help="切回国内版账号（去掉自映射，裸名走国内版）")
+    s.add_argument("--models", action="append", help="临时覆盖切换模型（逗号分隔，可多次）")
+    s.add_argument("--dry-run", action="store_true", help="只看会改什么，不写入")
+    s.add_argument("--skip-missing", action="store_true", help="国内版没有的模型跳过而不是报错")
+    s.add_argument("--force", action="store_true", help="移除已有的自定义映射")
+    add_common(s)
+    s.set_defaults(func=cmd_switch_cn)
+
+    sm = wsub.add_parser("models", help="查看 / 设置参与切换的模型名")
+    add_common(sm)
+    sm.set_defaults(func=cmd_switch_models_show)
+    smsub = sm.add_subparsers(dest="models_cmd", metavar="<subcommand>")
+
+    s = smsub.add_parser("show", help="查看切换模型列表（默认）")
+    add_common(s)
+    s.set_defaults(func=cmd_switch_models_show)
+
+    s = smsub.add_parser("set", help="设为指定模型列表（写入 ~/.config/workbuddy/config.json）")
+    s.add_argument("models", nargs="+", help="模型名，可空格或逗号分隔")
+    add_common(s)
+    s.set_defaults(func=cmd_switch_models_set)
+
+    s = smsub.add_parser("add", help="往列表里加模型")
+    s.add_argument("models", nargs="+")
+    add_common(s)
+    s.set_defaults(func=cmd_switch_models_add)
+
+    s = smsub.add_parser("remove", help="从列表里移除模型")
+    s.add_argument("models", nargs="+")
+    add_common(s)
+    s.set_defaults(func=cmd_switch_models_remove)
+
+    s = smsub.add_parser("reset", help="清除本地设置，恢复自动（cc-switch 探测 → 内置默认）")
+    add_common(s)
+    s.set_defaults(func=cmd_switch_models_reset)
 
     # tasks（签到 / 做任务）
     tk = sub.add_parser("tasks", help="签到 / 任务：总览、记录、一键执行、计划与调度")

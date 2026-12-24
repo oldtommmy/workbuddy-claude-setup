@@ -38,6 +38,7 @@ description: 排查和配置本机 workbuddy 网关（workbuddy-manager 面板 :
 
 ```bash
 wb accounts login                    # 扫码添加账号（终端二维码；--realm global 国际版）
+wb accounts login --realm global --region HK   # 国际版新号（地区必填：HK/MO/SG/TH/PH/MY/ID，否则聊天报 14017）
 wb accounts login --uid 2ec9ff86     # 重登指定账号
 wb accounts note 2ec9ff86 备用号     # 备注（不带文字 = 清除）
 wb accounts checkin 2ec9ff86         # 签到（checkin-all 全部）
@@ -46,9 +47,33 @@ wb keys create my-agent --quota-credit 500 --expires-days 30
 wb keys disable 2                    # 停用 / wb keys enable 2 启用
 wb model-map set sonnet=deepseek-v4.1-flash
 wb model-map unset sonnet            # 或 wb model-map 查看
+wb switch status                     # 当前走国内版还是国际版账号（见下节）
+wb switch global                     # 一键切到国际版账号（不改 cc-switch，靠模型映射）
+wb switch cn                         # 一键切回国内版账号
+wb accounts weight 2ec9ff86 2        # 账号权重乘数（同版本多号时调抽中概率；0 = 恢复默认）
 wb settings list                     # 可读写的设置项；wb settings get <名称> / set <名称> <JSON|@文件>
 wb accounts export -o backup.zip     # 导出全部账号凭证
 ```
+
+## 切换账号（国内版 / 国际版，`wb switch`）
+
+网关没有「当前账号」开关：账号按版本分池，**模型名决定走哪个池**（裸名 / `cn:` → 国内版账号；`global:` 前缀 → 国际版账号）。
+cc-switch 发的是裸模型名，所以 `wb switch` 用面板「模型映射」把裸名改写来切换，**不需要动 cc-switch**：
+
+```bash
+wb switch                            # = wb switch status：当前模式、切换模型、各版本账号与积分
+wb switch global                     # 切到国际版：deepseek-v4.1-flash → global:deepseek-v4.1-flash ...
+wb switch cn                         # 切回国内版：去掉自映射，恢复裸名（国内版默认）
+wb switch global --dry-run           # 只看会改什么
+wb switch models                     # 当前参与切换的模型名（默认只读 cc-switch 数据库自动探测）
+wb switch models set deepseek-v4.1-flash kimi-k3.1-pro   # 写死列表到 ~/.config/workbuddy/config.json
+wb switch models add glm-5.4 / remove glm-5.4 / reset     # reset = 清除本地设置恢复自动探测
+```
+
+- 切换模型列表来源：`config.json` 的 `switch_models` → 只读 `~/.cc-switch/cc-switch.db` 里指向本面板的 Claude 供应商 env（去掉 `[1m]` 后缀）→ 内置默认（`deepseek-v4.1-flash, kimi-k3.1-pro`）。
+- 目标版本的模型目录里没有的模型会报错拒绝（`--skip-missing` 跳过）；已有自定义映射冲突会报错（`--force` 覆盖）。
+- 同版本多账号：平滑加权轮询，`wb accounts weight <id> <0.1–100>` 设乘数（0 = 恢复默认 1.0；会触发上游重载）；`wb accounts disable/enable` 可把某个号移出/放回池子。
+- 切换是网关级：所有发裸模型名的客户端都会跟着切；想单独用另一版本可在请求里显式带 `cn:` / `global:` 前缀。
 
 ## 签到 / 做任务（`wb tasks`）
 
@@ -83,7 +108,7 @@ wb tasks checkin-logs [--uid ID] [--days 7]   # 签到记录；checkin-logs clea
 
 ## 写操作纪律
 
-- 只读命令可自由执行：`status` `doctor` `accounts` `accounts show/credits/test` `upstream` `models` `stats` `keys` `keys usage` `model-map` `settings get/list` `logs ...`
+- 只读命令可自由执行：`status` `doctor` `accounts` `accounts show/credits/test` `upstream` `models` `stats` `keys` `keys usage` `model-map` `settings get/list` `switch` / `switch status` / `switch models` `logs ...`
 - **先向用户说明影响并征得同意，再加 `--yes`**：
   - `wb restart --yes`（重启上游，中断进行中的请求）
   - `wb accounts force-cooling <id> --seconds N --yes`（账号退出轮换）
@@ -95,7 +120,7 @@ wb tasks checkin-logs [--uid ID] [--days 7]   # 签到记录；checkin-logs clea
   - `wb tasks skip <id> --yes`（账号不再参与上游定时任务：签到 / 保活 / 旅行等；`--off` 恢复不需 --yes）
   - `wb tasks logs clear --yes` / `wb tasks checkin-logs clear --yes`（清空记录）
   - `wb tasks run claim --wait`（对腾讯发起领奖写入）；`wb tasks run full --confirm` 会伪造活跃上报，**必须用户明确同意**，且先跑 `preview`
-- 无需 `--yes` 但会触发外部调用、短暂重启上游或改变配置：`wb accounts clear-cooling`、`wb accounts refresh-credits`（不带 `--cached` 时强制查腾讯）、`wb accounts checkin-all`、`wb model-map set/unset`、`wb settings set`、`wb tasks plan set`、`wb tasks claim-schedule on|off`、`wb tasks refresh-plan on|off`、`wb tasks scheduler keep`、`wb tasks plan run <task>`、`wb tasks refresh-now`、`wb tasks claim-compensation`
+- 无需 `--yes` 但会触发外部调用、短暂重启上游或改变配置：`wb accounts clear-cooling`、`wb accounts refresh-credits`（不带 `--cached` 时强制查腾讯）、`wb accounts checkin-all`、`wb accounts weight`（触发上游重载）、`wb model-map set/unset`、`wb settings set`、`wb switch global|cn`（改模型映射：影响所有经网关的裸名请求，先确认用户要切哪个版本）、`wb switch models set|add|remove|reset`（改本地配置）、`wb tasks plan set`、`wb tasks claim-schedule on|off`、`wb tasks refresh-plan on|off`、`wb tasks scheduler keep`、`wb tasks plan run <task>`、`wb tasks refresh-now`、`wb tasks claim-compensation`
 - **`wb accounts login` 是交互操作**：先告诉用户「终端里会出现二维码，请用手机扫」，再执行；不要自己重复轮询。`--no-wait` 只发起不等待。
 - 不要把 `wbk_` 密钥明文写进回复或日志；`wb keys create` 的明文只给用户看一次。
 - 不要直接改 `manager.db` 或账号 JSON 文件——用 `wb` / `wb api`，冷却计算、上游重载、缓存失效这些副作用都在服务端。
@@ -106,7 +131,7 @@ wb tasks checkin-logs [--uid ID] [--days 7]   # 签到记录；checkin-logs clea
 - 密码来源：`WB_ADMIN_PASSWORD` → config.json `password` → `~/.claude/cc-cost-statusline.json` 的 `manager_password` / `wb_db` 旁的 `initial-admin-password.txt` → 默认安装目录的 `initial-admin-password.txt`。
 - cookie 缓存在 `~/.config/workbuddy/cookie`（0600），过期自动重登；没有自己的 cookie 时会复用 `~/.claude/cc-cost-statusline.cookie`。
 - `wb login --password <管理员密码>` 保存凭据并验证；`wb logout` 清本地 cookie。
-- 配置文件：`~/.config/workbuddy/config.json`（`url` / `username` / `password` / `workbuddy_dir`，0600）。
+- 配置文件：`~/.config/workbuddy/config.json`（`url` / `username` / `password` / `workbuddy_dir` / `switch_models`，0600）。
 
 ## 限制（用 `wb api` 兜底或走面板）
 
