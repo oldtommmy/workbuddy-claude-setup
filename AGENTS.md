@@ -1,11 +1,55 @@
-# AGENTS.md — 把本仓库交给 agent 帮用户从零跑通 workbuddy + Claude
+# workbuddy-claude-setup 产品说明书（AGENTS.md）
 
-> 这份文件写给**接手本分支的另一位 agent**（Claude Code / Codex / 其它）。
-> 目标：检查用户电脑上有没有 Claude 桌面端、cc-switch 等依赖 → 缺的提示并帮用户下载安装 →
-> 配置 workbuddy 后端与 `wb` CLI（`workbuddy-api`）→ 把 Claude 接到网关 → **教会用户日常完整闭环**（怎么用、怎么换模型、怎么排查）。
-> 用户是中文用户时用中文沟通；所有命令都可以直接复制执行。
+> 给 agent 的安装、配置与使用手册（Claude Code / Codex / 其它）：读这一份就能独立帮用户从零装好、配好、跑通，并教会用户日常使用。用户是中文用户时用中文沟通；命令都可直接复制执行。
 
-本分支：`add-workbuddy-api`（在 `main` 基础上增加了 `workbuddy-api/`、`workbuddy-native/`、`cc-cost-statusline/`，见本文末尾「仓库结构」）。
+## 产品是什么
+
+把 **workbuddy 的模型额度** 接到 **Claude 桌面端** 的本机方案（macOS，原生无 Docker / 无虚拟机）。装好后 Claude 桌面端照常聊天，请求经本机网关转发到 workbuddy 账号池；`/wb-model` 一键切换实际调用的模型（不用改 cc-switch / Claude 设置）；`wb` CLI 负责排查与配置；可选状态栏显示模型、今日 / 本轮费用、缓存命中率和积分余额。
+
+### 架构与数据流
+
+```
+Claude 桌面端 ─▶ cc-switch 本地代理 :15721 ─▶ workbuddy-manager 网关 :7864 ─▶ workbuddy2api 上游 :7863 ─▶ workbuddy 账号池（国内版 / 国际版）
+   （不装 cc-switch 时直连 :7864）           │ 模型映射（/wb-model 改写这里）       │
+                                           ├─ manager.db：请求日志 / 真实扣费 / 积分快照
+                                           └─ data/workbuddy2api/auths：账号凭证
+                     wb CLI / 状态栏：只读 manager.db + 面板 API
+```
+
+### 组件
+
+| 组件 | 作用 | 必需 |
+|---|---|---|
+| `workbuddy-native/` | 后端：面板 `:7864` + 上游 `:7863`；`bootstrap.sh`、`workbuddy` 控制脚本 | 必需 |
+| `workbuddy-api/` | `wb` CLI、`/wb-model`（+ 终端 `wb-model` 交互菜单）、`workbuddy-api` skill | 必需（agent 的主力工具） |
+| `cc-cost-statusline/` | Claude 桌面端输入框上方状态栏 | 可选 |
+| Claude 桌面端（外部） | 用户聊天的客户端 | 必需 |
+| cc-switch（外部） | 多供应商管理 + 本地代理；不装可直连 `:7864` | 可选 |
+| Go（外部） | 仅 Intel Mac 重建上游二进制时需要 | 按需 |
+
+### 环境要求与下载地址
+
+| 依赖 | 要求 | 缺了怎么办（先征得用户同意再装） |
+|---|---|---|
+| macOS | 必需 | 其它系统只能远程用 `wb --url` |
+| Python | ≥ 3.11 | `brew install python@3.12` · https://www.python.org/downloads/ |
+| Claude 桌面端 | 必需 | `brew install --cask claude` · https://claude.com/download |
+| Claude Code CLI | 可选（桌面端已内置） | `npm install -g @anthropic-ai/claude-code` · https://docs.anthropic.com/en/docs/claude-code/setup |
+| cc-switch | 可选 | `brew install --cask cc-switch` · https://github.com/farion1231/cc-switch/releases/latest |
+| Homebrew | 装上面东西时用 | https://brew.sh |
+| Go | Intel Mac 重建二进制时 | `brew install go` |
+
+`wb env` 会逐项只读检查并给出 `fix` / `download`（见第 1 节）。
+
+### 阅读顺序（首次安装请按序执行）
+
+0 红线 → 1 环境自检 → 2 部署后端 + 安装 `wb` → 3 登录账号 + 建 API Key → 4 接 Claude（cc-switch 或直连）→ 5 教用户日常闭环 → 6 可选状态栏 → 7 验收清单 → 8 FAQ → 9 仓库结构
+
+本分支：`add-workbuddy-api`（在 `main` 基础上增加了 `workbuddy-api/`、`workbuddy-native/`、`cc-cost-statusline/`）。克隆到非桌面目录：
+
+```bash
+git clone https://github.com/oldtommmy/workbuddy-claude-setup.git ~/workbuddy-claude-setup -b add-workbuddy-api
+```
 
 ---
 
@@ -21,7 +65,7 @@
    改 cc-switch 走它的 GUI（或告诉用户点什么）；改 workbuddy 走 `wb` / `wb api`。
 5. 有副作用的写操作（重启、删除账号、删 key、强制冷却、`tasks run full` 等）**先解释影响、征得同意**再加 `--yes`。
 6. **克隆 / 存放目录不要放在 `~/Desktop`、`~/Documents`、`~/Downloads`**：macOS TCC 会让 Claude 桌面端的状态栏子进程读不到那里的 SQLite 数据库。
-   推荐 `~/workbuddy-claude-setup`（`git clone https://github.com/oldtommmy/workbuddy-claude-setup.git ~/workbuddy-claude-setup -b add-workbuddy-api`）。
+   推荐 `~/workbuddy-claude-setup`（克隆命令见开头）。
 7. 本仓库**不包含任何账号凭证、密钥、密码或数据库**；首次运行后由用户扫码登录并生成。
 
 ---
@@ -83,7 +127,7 @@ python3 <仓库>/workbuddy-api/cli/wb env --json
 | `claude_code_cli` | 可选；Claude 桌面端已内置。想用终端版 `claude` 才需要：`npm install -g @anthropic-ai/claude-code`（https://docs.anthropic.com/en/docs/claude-code/setup） |
 | `cc_switch` | **cc-switch**（开源的多供应商切换器，Claude 供应商管理 + 本地代理）。缺了：告诉用户这是可选组件——① 想装：下载 https://github.com/farion1231/cc-switch/releases/latest （macOS 选 `CC-Switch-v*-macOS.dmg`）或 `brew install --cask cc-switch`（需同意）；② 不想装也可以，用第 4 节「路 B：直连 `~/.claude/settings.json`」照样跑通。建议装上，用户切其它供应商/多号时更省事 |
 | `brew` | Homebrew（https://brew.sh）。仅在需要用它安装上面的东西时提示 |
-| `native_dir` | 没找到 `workbuddy-native/workbuddy`。克隆完整仓库（含 `workbuddy-native/`）到非桌面目录，或 `wb config` / `~/.config/workbuddy/config.json` 里设 `workbuddy_dir`，或 `export WB_NATIVE_DIR=...` |
+| `native_dir` | 没找到 `workbuddy-native/workbuddy`。克隆完整仓库（含 `workbuddy-native/`）到非桌面目录，或在 `~/.config/workbuddy/config.json` 里设 `workbuddy_dir`（或 `workbuddy-api/install.sh --native <dir>`），或 `export WB_NATIVE_DIR=...` |
 | `bin_upstream` | 上游二进制缺失或架构与当前 Mac 不匹配（仓库内置的是 Apple Silicon arm64）。重新跑 `workbuddy-native/bootstrap.sh` 会自动用 Go 重建（需要 `go`：`brew install go`）；或按 `fix` 里的 `go build` 命令手动建 |
 | `bootstrap` | 后端依赖 `.venv` / `config.json` 还没生成：`cd <native_dir> && ./bootstrap.sh`（幂等，可重复跑） |
 | `task_scripts` | `data/workbuddy2api/scripts` → `app/upstream/scripts` 的符号链接（`wb tasks run` 用）；重跑 `bootstrap.sh` 即可 |
@@ -339,7 +383,7 @@ python3 configure.py         # 往生效的 configLibrary JSON 顶层写 "sessio
 
 - `install.sh` 需要管理员密码：先 `sudo -n true` 探测；没有免密 sudo 就把上面两行交给用户自己在终端执行（不要卡住等密码）。
 - 然后**重启 Claude 桌面端**。验证：`~/.claude/cc-cost-statusline.last` 的 mtime 会更新，内容是最后一行输出。
-- 数据：`manager.db` 的 `request_logs`（真实积分/费用、`mapped_model`、`realm`、`credits_snapshot`）；若装了 cc-switch，还会只读它的 `proxy_request_logs` 来把请求配对成「本轮」费用（最近一次用户提问之后，时间来自 `~/.claude/projects/*/<cli>.jsonl`）。不装 cc-switch（路 B 直连）也能用：本轮直接按面板 `request_logs` 求和。
+- 数据：`manager.db` 的 `request_logs`（真实积分/费用、`mapped_model`、`realm`、`credits_snapshot`）；若装了 cc-switch，还会只读它的 `proxy_request_logs` 做本会话归属，配对出本会话「今日」和「本轮」（最近一次用户提问之后，时间来自 `~/.claude/projects/*/<cli>.jsonl`）的费用以及缓存命中率。不装 cc-switch（路 B 直连）也能用：今日为网关今日合计、本轮按面板 `request_logs` 求和、缓存命中率用面板今日 `cache_hit / (hit + miss + write)`。
 - 默认会自动找 `<仓库>/workbuddy-native/data/manager/manager.db`（`~/workbuddy-claude-setup` 或 `WB_NATIVE_DIR`）；不在这些位置时写 `~/.claude/cc-cost-statusline.json`：
   ```json
   {"wb_db": "/abs/path/to/workbuddy-native/data/manager/manager.db", "usd_cny": 7.1, "manager_url": "http://127.0.0.1:7864"}

@@ -4,7 +4,7 @@
 `workbuddy-native/`（面板 + 上游网关）、`workbuddy-api/`（`wb` CLI + `/wb-model` 换模型 + agent skill）、`cc-cost-statusline/`（Claude 桌面端输入框上方的费用状态栏）。
 
 > **把本仓库交给别的 agent 帮你从零装好、配好、教会你怎么用？**
-> 让 agent 先读 [`AGENTS.md`](AGENTS.md) —— 里面是完整闭环：检查 Claude / cc-switch / Python 装没装（缺了给下载地址并征求同意帮你装）→ 部署后端 → 登录账号建 API Key → 把 Claude 接到网关（cc-switch 或直连二选一）→ 教你日常怎么换模型、看余额、排查故障。
+> 让 agent 先读 [`AGENTS.md`](AGENTS.md)（产品说明书：架构、环境要求与下载地址、安装、配置、使用闭环、排障）—— 完整闭环：检查 Claude / cc-switch / Python 装没装（缺了给下载地址并征求同意帮你装）→ 部署后端 → 登录账号建 API Key → 把 Claude 接到网关（cc-switch 或直连二选一）→ 教你日常怎么换模型、看余额、排查故障。
 
 > 仓库中不包含任何账号登录态、API Key、管理员密码或请求数据库；首次运行后通过浏览器登录添加账号并生成 API Key。
 
