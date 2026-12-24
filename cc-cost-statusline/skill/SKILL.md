@@ -12,13 +12,13 @@ Status-line program for Claude Desktop (`sessionStatusLine` setting) backed by w
 - `~/Library/Application Support/Claude-3p/claude-code-sessions/*/*/<local_sid>.json` → `cliSessionId` mapping
 - `POST http://127.0.0.1:7864/api/accounts/refresh-credits?force=true` → live Tencent credit balance, only when new `request_logs` appeared since the last fetch (5 s cooldown, 10 min fallback refresh)
 
-Output format (one line): actual upstream model as routed by the gateway (no `global:`/`cn:` prefix, no leading realm tag) │ today's real spend in CNY │ this turn's real spend in CNY (requests since the latest user prompt in the session transcript) │ credit balances: `积分 国内 X`, plus `│ 国际 Y` only when an international account is logged in (otherwise the separator and segment are omitted entirely). No session total segment, no `~` estimate prefix.
+Output format (one line): actual upstream model as routed by the gateway (no `global:`/`cn:` prefix, no leading realm tag; display name title-cased per `-` segment, e.g. `Deepseek-V4.1-Flash`) │ this session's today real spend in CNY │ this turn's real spend in CNY (requests since the latest user prompt in the session transcript) │ this session's prompt cache hit rate (`cache_read / (input + cache_read + cache_write)`, 1 decimal) │ credit balances: `积分 国内 X`, plus `· 国际 Y` (middle dot separator) only when an international account is logged in (otherwise that part and the separator are omitted entirely). No session total segment, no `~` estimate prefix.
 
 ```
-deepseek-v4.1-flash │ 今日 ¥5.16 │ 本轮 ¥0.11 │ 积分 国内 1573 │ 国际 350
+Deepseek-V4.1-Flash │ 今日 ¥5.74 │ 本轮 ¥0.22 │ 缓存命中 98% │ 积分 国内 1552 · 国际 350
 ```
 
-A new conversation with no proxy request rows prints an empty line (hidden). With cc-switch absent (direct connection) today's totals + balance are still shown, and 本轮 falls back to summing today's rows since the last user prompt.
+A new conversation with no proxy request rows prints an empty line (hidden). With cc-switch absent (direct connection) today's spend is the gateway-wide total for today, 本轮 sums today's panel rows since the last user prompt, and the cache hit rate uses today's panel `cache_hit / (hit + miss + write)` totals.
 
 ## Layout
 

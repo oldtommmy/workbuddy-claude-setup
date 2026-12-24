@@ -5,12 +5,16 @@
 One colored line above the message box (the desktop app only renders the first
 non-empty line, max 200 visible graphemes, ANSI 31-36 / 91-96 only):
 
-  deepseek-v4.1-flash │ 今日 ¥4.28 │ 本轮 ¥0.03 │ 积分 国内 1610 │ 国际 350
+  Deepseek-V4.1-Flash │ 今日 ¥4.28 │ 本轮 ¥0.03 │ 缓存命中 98% │ 积分 国内 1610 · 国际 350
 
-Segments: actual routed model (no global:/cn: prefix), today's real CNY spend,
-this turn's real CNY spend (requests since the latest user prompt), and credit
-balances per realm (国内 always; 国际 only when an international account is
-logged in — otherwise that segment and its separator are omitted).
+Segments: actual routed model (no global:/cn: prefix; display name title-cased per
+'-' segment), this session's today real CNY spend (falls back to gateway-wide today
+without cc-switch), this turn's real CNY spend (requests since the latest user
+prompt in the session transcript), this session's prompt cache hit rate
+(cache_read / (input + cache_read + cache_write); without cc-switch: today's panel
+cache_hit / (hit + miss + write)), and credit balances per realm separated by a
+middle dot (国内 always; 国际 only when an international account is logged in —
+otherwise that part and the separator are omitted).
 
 New conversations with no request rows print an empty line (hidden).
 
@@ -121,6 +125,11 @@ def fmt_tok(n):
     if n >= 1000:
         return "%.0fK" % (n / 1000.0)
     return str(n)
+
+
+def pretty_model(name):
+    """模型展示名：按 '-' 分段，每段首字母大写（deepseek-v4.1-flash → Deepseek-V4.1-Flash）。"""
+    return "-".join((p[:1].upper() + p[1:]) if p else p for p in str(name or "").split("-"))
 
 
 def fmt_pct(hit):
@@ -489,7 +498,6 @@ def main():
         ERRS.append("cc:%r" % (e,))
 
     # ---------- workbuddy-manager: real credits / CNY / balance ----------
-    wb_today = None       # (n, credit, cny, has_unpriced)
     real = None           # (mapped_model, realm, account) — 真正发往上游的模型
     bal_by_realm = {}     # realm -> credits
     wrows_today = []      # (id, ts, model, prompt_tokens, completion_tokens, credit, cost)
@@ -498,7 +506,8 @@ def main():
         cur = con.cursor()
         wrows_today = cur.execute(
             "SELECT id, ts, COALESCE(model,''), COALESCE(prompt_tokens,0),"
-            " COALESCE(completion_tokens,0), COALESCE(credit,0), cost"
+            " COALESCE(completion_tokens,0), COALESCE(credit,0), cost,"
+            " COALESCE(cache_hit_tokens,0), COALESCE(cache_miss_tokens,0), COALESCE(cache_write_tokens,0)"
             " FROM request_logs WHERE ts>=? AND (COALESCE(prompt_tokens,0)+COALESCE(completion_tokens,0))>0"
             " ORDER BY ts",
             (t0,),
@@ -516,13 +525,6 @@ def main():
             ).fetchone()
             if row:
                 real = row
-            if today_rows and wrows_today:
-                wb_today = _localize(today_rows, wrows_today)
-        if wb_today is None and wrows_today:
-            tot_cr = sum(float(r[5] or 0) for r in wrows_today)
-            tot_c = sum(float(r[6] or 0) for r in wrows_today)
-            has_unpriced = any(r[6] is None or float(r[6] or 0) <= 0 for r in wrows_today)
-            wb_today = (len(wrows_today), tot_cr, tot_c, has_unpriced)
         # uid 前 8 位 -> realm（由 request_logs 的 account 形如 '昵称(uid8)' 推断）
         uid_realm = {}
         for acc, rlm in cur.execute(
@@ -552,18 +554,55 @@ def main():
     except Exception as e:
         ERRS.append("wb:%r" % (e,))
 
-    # ---------- 本轮：最近一次用户提问（turn_start）之后的真实花费 ----------
+    # ---------- 今日：本会话（该 cli session）今天的真实花费 ----------
+    # request_logs 没有 session_id，只能靠 cc-switch 的 proxy_request_logs 做会话归属；
+    # 没装 cc-switch（直连）时退化为网关今日合计（所有客户端/会话之和）。
+    today_cost = None
+    if not any(e.startswith("cc:") for e in ERRS):
+        sess_today = [r for r in sess_rows if r[0] >= t0]
+        if sess_today and wrows_today:
+            tw = _localize(sess_today, wrows_today)
+            today_cost = tw[2] if tw else sum(float(r[6] or 0) * USD_CNY for r in sess_today)
+        elif sess_today:
+            today_cost = sum(float(r[6] or 0) * USD_CNY for r in sess_today)
+        else:
+            today_cost = 0.0
+    elif wrows_today:
+        today_cost = sum(float(r[6] or 0) for r in wrows_today)
+    elif today_cc:
+        today_cost = today_cc[1] * USD_CNY
+
+    # ---------- 本轮：最近一次用户提问（turn_start）之后的真实花费（本会话） ----------
     turn_cost = None
     if turn_start is not None:
         tt = int(turn_start)
-        if wrows_today:
-            tw = _localize(today_rows, wrows_today, since=tt) if today_rows else None
+        if sess_rows:
+            tw = _localize(sess_rows, wrows_today, since=tt) if wrows_today else None
             if tw:
                 turn_cost = tw[2]
             else:
-                turn_cost = sum(float(r[6] or 0) for r in wrows_today if r[1] >= tt)
+                st = [r for r in sess_rows if r[0] >= tt]
+                turn_cost = sum(float(r[6] or 0) * USD_CNY for r in st)
+        elif wrows_today:
+            turn_cost = sum(float(r[6] or 0) for r in wrows_today if r[1] >= tt)
         elif today_rows:
             turn_cost = sum(float(r[6] or 0) * USD_CNY for r in today_rows if r[0] >= tt)
+
+    # ---------- 缓存命中率：本会话 cache_read / (input + cache_read + cache_write) ----------
+    cache_rate = None
+    if sess_rows:
+        tot_in = sum(int(r[2] or 0) for r in sess_rows)
+        tot_cr = sum(int(r[4] or 0) for r in sess_rows)
+        tot_cw = sum(int(r[5] or 0) for r in sess_rows)
+        denom = tot_in + tot_cr + tot_cw
+        if denom > 0:
+            cache_rate = 100.0 * tot_cr / denom
+    elif wrows_today and len(wrows_today[0]) >= 10:
+        # 直连（无 cc-switch）：用面板今日的 cache_hit / miss / write 汇总
+        tot_hit = sum(int(r[7] or 0) for r in wrows_today)
+        denom = tot_hit + sum(int(r[8] or 0) for r in wrows_today) + sum(int(r[9] or 0) for r in wrows_today)
+        if denom > 0:
+            cache_rate = 100.0 * tot_hit / denom
 
     # ---------- compose ----------
     model_name = ""
@@ -589,17 +628,19 @@ def main():
         # 用户要求去掉估算前缀 ~
         return col("93", fmt_cny(v))
 
-    parts = [col("94", model_name)]
+    parts = [col("94", pretty_model(model_name))]
 
-    # 今日
-    if wb_today:
-        parts.append("今日 " + p_cny(wb_today[2]))
-    elif today_cc:
-        parts.append("今日 " + p_cny(today_cc[1] * USD_CNY))
+    # 今日（本会话今日；无 cc-switch 的直连模式为网关今日合计）
+    if today_cost is not None:
+        parts.append("今日 " + p_cny(today_cost))
 
     # 本轮
     if turn_cost is not None:
         parts.append("本轮 " + p_cny(turn_cost))
+
+    # 缓存命中率（本会话）
+    if cache_rate is not None:
+        parts.append(col("96", "缓存命中 " + fmt_pct(cache_rate) + "%"))
 
     # 积分（国内 / 国际分开；没登录国际版账号就不显示「国际」及其分隔符）
     acct_realms = _accounts_realms()
@@ -610,7 +651,7 @@ def main():
     if "global" in realms:
         bal.append(col("92", "国际 " + fmt_credit(bal_by_realm.get("global", 0))))
     if bal:
-        parts.append(col("92", "积分 ") + " │ ".join(bal))
+        parts.append(col("92", "积分 ") + " · ".join(bal))
 
     line = " │ ".join(parts)
     if dwidth(ANSI_RE.sub("", line)) > MAX_VISIBLE:

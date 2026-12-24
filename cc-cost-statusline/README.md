@@ -1,17 +1,18 @@
 # cc-cost-statusline
 
-给 **Claude 桌面端** 输入框上方加一行实时费用状态栏：显示「实际模型 │ 今日费用 │ 本轮费用 │ 积分 国内 / 国际」。
+给 **Claude 桌面端** 输入框上方加一行实时费用状态栏：显示「实际模型 │ 本会话今日费用 │ 本轮费用 │ 缓存命中率 │ 积分 国内 · 国际」。
 
 示例（带 ANSI 颜色）：
 
 ```
-deepseek-v4.1-flash │ 今日 ¥5.16 │ 本轮 ¥0.11 │ 积分 国内 1573 │ 国际 350
+Deepseek-V4.1-Flash │ 今日 ¥5.74 │ 本轮 ¥0.22 │ 缓存命中 98% │ 积分 国内 1552 · 国际 350
 ```
 
-- 模型名来自面板 `request_logs.mapped_model`（真正发往上游的模型，已去掉 `global:` / `cn:` 前缀，也不再在模型名前加「国内/国际」）。
-- **今日**：当日真实扣费（`request_logs.cost` 人民币，不加 `~` 估算前缀）。
-- **本轮**：最近一次用户提问（`~/.claude/projects/*/<cli>.jsonl` 里最后一条真实 user 消息）之后的真实花费；没有 cc-switch 时用价格表/美元列估算。
-- **积分**：`国内 X` 始终显示；只有登录了国际版账号（`data/workbuddy2api/auths/` 里存在国际版凭证）才显示 `│ 国际 Y`，否则连同分隔符一起省略。积分只显示余额，不再跟在今日费用后面。
+- **模型**：面板 `request_logs.mapped_model`（真正发往上游的模型）；已去掉 `global:` / `cn:` 前缀和开头版本标签；展示名按 `-` 分段首字母大写（`deepseek-v4.1-flash` → `Deepseek-V4.1-Flash`、`kimi-k3.2-flash` → `Kimi-K3.2-Flash`）。
+- **今日**：**本会话**当天的真实扣费（`request_logs.cost` 人民币，不加 `~`）。面板 `request_logs` 没有 session_id，本会话归属靠 cc-switch 的 `proxy_request_logs.session_id` 配对；没装 cc-switch（直连）时退化为网关当日合计（所有会话/客户端之和）。
+- **本轮**：本会话最近一次用户提问（`~/.claude/projects/*/<cli>.jsonl` 里最后一条真实 user 消息）之后的真实花费；没有 cc-switch 时用价格表/美元列估算。
+- **缓存命中率**：本会话 `cache_read / (input + cache_read + cache_write)`（来自 cc-switch 的 token 统计，保留 1 位小数）；直连时用面板今日 `cache_hit / (hit + miss + write)` 汇总。
+- **积分**：`国内 X` 始终显示；只有登录了国际版账号（`data/workbuddy2api/auths/` 里存在国际版凭证）才显示 `· 国际 Y`（中间用间隔号 `·` 分隔），否则连同分隔符一起省略。
 
 桌面端限制：只显示第一行、最多 200 字符，只支持 ANSI 31–36 / 91–96 前景色，超时 10 秒。新对话还没有任何请求记录时输出空行，不显示状态栏。
 
@@ -54,8 +55,8 @@ deepseek-v4.1-flash │ 今日 ¥5.16 │ 本轮 ¥0.11 │ 积分 国内 1573 �
 - `~/.cc-switch/cc-switch.db`（可选，仅在装了 cc-switch 时）：`proxy_request_logs` 里桌面端传进来的 `local_xxx` 会话 id 先经
   `~/Library/Application Support/Claude-3p/claude-code-sessions/*/*/local_xxx.json` 映射到 `cliSessionId`；用来做本会话归属和 `request_model` 提示。
   没装 cc-switch（直连 `~/.claude/settings.json` → 网关）也能用：只显示今日合计 + 余额。
-- workbuddy-manager 面板的 `manager.db`（`request_logs` 表）：上游返回的真实扣费 `credit`（积分）和 `cost`（人民币）。
-  通过时间戳（±4s）+ prompt/completion token 数把 cc-switch 的每条请求与面板日志一一配对，得到「本轮」（最近一次用户提问之后）和今日的真实费用。
+- workbuddy-manager 面板的 `manager.db`（`request_logs` 表）：上游返回的真实扣费 `credit`（积分）和 `cost`（人民币），以及 `cache_hit_tokens/cache_miss_tokens/cache_write_tokens`。
+  通过时间戳（±4s）+ prompt/completion token 数把 cc-switch 的每条请求与面板日志一一配对，得到本会话「今日」和「本轮」（最近一次用户提问之后）的真实费用。
 - **实时余额**：状态栏渲染时若发现 `request_logs` 有新请求（或距上次查询超过 10 分钟），会调用本机 manager 的
   `POST /api/accounts/refresh-credits?force=true` 向腾讯拉取最新积分并写回 `credits_snapshot`，随后从快照读取；
   没有新请求时不重复请求上游（5 秒冷却）。管理员会话 cookie 缓存在 `~/.claude/cc-cost-statusline.cookie`，
