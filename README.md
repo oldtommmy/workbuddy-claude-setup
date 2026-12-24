@@ -42,6 +42,19 @@ cd workbuddy-claude-setup/workbuddy-native
 
 完整教程（包含每一步命令、验收清单和排查）见 [`workbuddy-claude-setup/PROMPT.md`](workbuddy-claude-setup/PROMPT.md)。
 
+## workbuddy-api（`wb` CLI + agent skill）
+
+`workbuddy-api/` 把本机 workbuddy-manager 的管理 API 封装成命令行 `wb` 和 Claude skill `workbuddy-api`，用于排查问题、免 GUI 配置和做签到 / 任务。只依赖 Python 3 标准库。
+
+```bash
+cd workbuddy-api
+bash install.sh    # 符号链接 ~/.local/bin/wb 和 ~/.claude/skills/workbuddy-api
+wb doctor          # 健康自检
+wb tasks           # 签到 / 做任务总览
+```
+
+完整命令见 [`workbuddy-api/README.md`](workbuddy-api/README.md) 和 [`workbuddy-api/skills/workbuddy-api/references/commands.md`](workbuddy-api/skills/workbuddy-api/references/commands.md)。
+
 ## 目录结构
 
 | 路径 | 说明 |
@@ -49,6 +62,7 @@ cd workbuddy-claude-setup/workbuddy-native
 | `workbuddy-native/` | 原生后端：`workbuddy` 控制脚本、`bootstrap.sh`、`app/` 面板源码与构建产物、`bin/workbuddy2api`（arm64 二进制）、`data/` 模板 |
 | `workbuddy-claude-setup/` | 状态栏安装脚本 `install.sh`、`configure.py`、`PROMPT.md`、`skill/SKILL.md` |
 | `cc-cost-statusline/` | 状态栏独立包：`cc-cost-statusline.py`、README、skill、安装/卸载脚本 |
+| `workbuddy-api/` | `wb` CLI + `workbuddy-api` agent skill：`cli/wb`、`skills/workbuddy-api/`、`install.sh`、README |
 
 ## 常用命令
 

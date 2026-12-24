@@ -1,0 +1,2618 @@
+#!/usr/bin/env python3
+"""wb — workbuddy-manager 命令行（给人和 agent 用的排查 / 配置工具）
+
+只依赖 Python 3 标准库。封装本机 workbuddy-manager（默认 http://127.0.0.1:7864）的管理 API：
+- cookie 登录 + 缓存（过期自动重登）
+- 高频只读命令（status / doctor / accounts / keys / models / stats / upstream / logs）
+- 少量写命令（签到、冷却、停用、建删 Key、重启上游），危险操作需 --yes
+- `wb api` 通用透传，覆盖其余全部路由
+"""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import os
+import subprocess
+import sys
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime
+
+VERSION = "0.3.0"
+DEFAULT_URL = "http://127.0.0.1:7864"
+EXIT_OK, EXIT_ERR, EXIT_USAGE, EXIT_DOWN = 0, 1, 2, 3
+
+
+# ───────────────────────────── 配置 / 凭据 ─────────────────────────────
+
+
+def config_dir() -> str:
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, "workbuddy")
+
+
+def config_path() -> str:
+    return os.path.join(config_dir(), "config.json")
+
+
+def cookie_path() -> str:
+    return os.path.join(config_dir(), "cookie")
+
+
+def load_config() -> dict:
+    try:
+        with open(config_path(), encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_config(cfg: dict) -> None:
+    os.makedirs(config_dir(), exist_ok=True)
+    tmp = config_path() + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, ensure_ascii=False, indent=2)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, config_path())
+
+
+def native_dir(cfg: dict | None = None) -> str:
+    cfg = cfg if cfg is not None else load_config()
+    return os.path.expanduser(cfg.get("workbuddy_dir") or "~/workbuddy-claude-setup/workbuddy-native")
+
+
+def resolve_password(cfg: dict):
+    """按优先级找管理员密码；返回 (密码, 来源说明) 或 (None, None)。"""
+    pw = os.environ.get("WB_ADMIN_PASSWORD") or cfg.get("password")
+    if pw:
+        return str(pw), "env/config"
+    sc_path = os.path.expanduser("~/.claude/cc-cost-statusline.json")
+    try:
+        with open(sc_path, encoding="utf-8") as fh:
+            sc = json.load(fh)
+        if sc.get("manager_password"):
+            return str(sc["manager_password"]), sc_path
+        wb_db = sc.get("wb_db")
+        if wb_db:
+            p = os.path.join(os.path.dirname(os.path.expanduser(wb_db)), "initial-admin-password.txt")
+            if os.path.isfile(p):
+                pw = open(p, encoding="utf-8").read().strip()
+                if pw:
+                    return pw, p
+    except Exception:
+        pass
+    p = os.path.join(native_dir(cfg), "data", "manager", "initial-admin-password.txt")
+    try:
+        pw = open(p, encoding="utf-8").read().strip()
+        if pw:
+            return pw, p
+    except Exception:
+        pass
+    return None, None
+
+
+# ───────────────────────────── 异常 ─────────────────────────────
+
+
+class PanelDown(Exception):
+    """面板连不上（连接被拒 / 超时）。"""
+
+
+class AuthError(Exception):
+    """登录失败 / 凭据缺失。"""
+
+
+class UserError(Exception):
+    """用法或本地前置条件错误。"""
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, payload):
+        self.status = status
+        self.payload = payload
+        detail = payload.get("detail") if isinstance(payload, dict) else payload
+        if not isinstance(detail, str):
+            detail = json.dumps(detail, ensure_ascii=False)[:500] if detail is not None else ""
+        super().__init__(f"HTTP {status}: {detail}" if detail else f"HTTP {status}")
+
+
+# ───────────────────────────── HTTP 客户端 ─────────────────────────────
+
+
+class Panel:
+    def __init__(self, url: str, username: str | None = None):
+        self.base = url.rstrip("/")
+        self.username = username or load_config().get("username") or "admin"
+        self.cookie = self._read_cookie()
+
+    @staticmethod
+    def _read_cookie() -> str:
+        # 自己的 cookie 优先；没有就复用状态栏已有的 cookie（同一套 wb_session）
+        for p in (cookie_path(), os.path.expanduser("~/.claude/cc-cost-statusline.cookie")):
+            try:
+                c = open(p, encoding="utf-8").read().strip()
+                if c.startswith("wb_session="):
+                    return c
+            except Exception:
+                pass
+        return ""
+
+    @staticmethod
+    def _write_cookie(value: str) -> None:
+        try:
+            os.makedirs(config_dir(), exist_ok=True)
+            with open(cookie_path(), "w", encoding="utf-8") as fh:
+                fh.write(value)
+            os.chmod(cookie_path(), 0o600)
+        except Exception:
+            pass
+
+    def _raw(self, method, path, body=None, params=None, auth=True, timeout=30):
+        url = self.base + path
+        if params:
+            qs = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
+            if qs:
+                url += ("&" if "?" in url else "?") + qs
+        headers = {"Accept": "application/json", "User-Agent": f"wb-cli/{VERSION}"}
+        data = None
+        if body is not None:
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        if auth and self.cookie:
+            headers["Cookie"] = self.cookie
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                status, rh, raw = resp.status, resp.headers, resp.read()
+        except urllib.error.HTTPError as exc:
+            status, rh, raw = exc.code, exc.headers, exc.read()
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            raise PanelDown(f"{self.base}（{reason}）") from None
+        for sc in rh.get_all("Set-Cookie") or []:
+            first = sc.split(";")[0].strip()
+            if first.startswith("wb_session="):
+                self.cookie = first
+                Panel._write_cookie(first)
+        if not raw:
+            return status, None
+        try:
+            return status, json.loads(raw.decode("utf-8"))
+        except Exception:
+            return status, raw.decode("utf-8", "replace")
+
+    def login(self) -> None:
+        pw, _src = resolve_password(load_config())
+        if not pw:
+            raise AuthError(
+                "未找到管理员密码：设置环境变量 WB_ADMIN_PASSWORD，或执行 `wb login --password <密码>` 保存"
+            )
+        status, payload = self._raw(
+            "POST", "/api/login", {"username": self.username, "password": pw}, auth=False, timeout=10
+        )
+        if status == 200 and self.cookie:
+            return
+        detail = payload.get("detail") if isinstance(payload, dict) else payload
+        raise AuthError(f"登录失败（HTTP {status}）: {detail}")
+
+    def request(self, method, path, body=None, params=None, auth=True, timeout=30):
+        status, payload = self._raw(method, path, body=body, params=params, auth=auth, timeout=timeout)
+        if auth and status in (401, 403):
+            self.login()
+            status, payload = self._raw(method, path, body=body, params=params, auth=auth, timeout=timeout)
+        if status >= 400:
+            raise ApiError(status, payload)
+        return payload
+
+    def get(self, path, **kw):
+        return self.request("GET", path, **kw)
+
+    def post(self, path, **kw):
+        return self.request("POST", path, **kw)
+
+    def put(self, path, **kw):
+        return self.request("PUT", path, **kw)
+
+    def delete(self, path, **kw):
+        return self.request("DELETE", path, **kw)
+
+    def download(self, path: str, timeout: int = 60) -> bytes:
+        """GET 原始字节（导出的 zip 等非 JSON 响应），401/403 自动重登一次。"""
+        headers = {"User-Agent": f"wb-cli/{VERSION}"}
+        if self.cookie:
+            headers["Cookie"] = self.cookie
+        req = urllib.request.Request(self.base + path, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as exc:
+            raw = exc.read()
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+            except Exception:
+                payload = raw.decode("utf-8", "replace")
+            if exc.code in (401, 403):
+                self.login()
+                return self.download(path, timeout)
+            raise ApiError(exc.code, payload) from None
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise PanelDown(f"{self.base}（{getattr(exc, 'reason', exc)}）") from None
+
+
+def build_panel(args) -> Panel:
+    cfg = load_config()
+    url = getattr(args, "url", None) or os.environ.get("WB_MANAGER_URL") or cfg.get("url") or DEFAULT_URL
+    return Panel(url)
+
+
+# ───────────────────────────── 格式化 ─────────────────────────────
+
+
+def dwidth(s: str) -> int:
+    return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in s)
+
+
+def pad(s: str, width: int) -> str:
+    return s + " " * max(0, width - dwidth(s))
+
+
+def print_table(headers, rows) -> None:
+    rows = [[str(c) for c in r] for r in rows]
+    widths = [dwidth(str(h)) for h in headers]
+    for r in rows:
+        for i, c in enumerate(r):
+            widths[i] = max(widths[i], dwidth(c))
+    print("  ".join(pad(str(h), widths[i]) for i, h in enumerate(headers)).rstrip())
+    for r in rows:
+        print("  ".join(pad(c, widths[i]) for i, c in enumerate(r)).rstrip())
+
+
+def fmt_dur(sec) -> str:
+    try:
+        sec = int(sec or 0)
+    except Exception:
+        return "0秒"
+    if sec <= 0:
+        return "0秒"
+    d, rem = divmod(sec, 86400)
+    h, rem = divmod(rem, 3600)
+    m, s = divmod(rem, 60)
+    parts = []
+    if d:
+        parts.append(f"{d}天")
+    if h:
+        parts.append(f"{h}小时")
+    if m and not d:
+        parts.append(f"{m}分")
+    if not parts:
+        parts.append(f"{s}秒")
+    return "".join(parts)
+
+
+def fmt_ts(value, fmt="%Y-%m-%d %H:%M") -> str:
+    if value in (None, "", 0):
+        return "-"
+    if isinstance(value, str):
+        if value.startswith("0001-01-01"):
+            return "-"
+        try:
+            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if dt.tzinfo is not None:
+                dt = dt.astimezone()
+            return dt.strftime(fmt)
+        except Exception:
+            return value
+    try:
+        return datetime.fromtimestamp(float(value)).strftime(fmt)
+    except Exception:
+        return str(value)
+
+
+def fmt_cost(v) -> str:
+    try:
+        v = float(v or 0)
+    except Exception:
+        return "-"
+    return f"¥{v:.4f}" if abs(v) < 10 else f"¥{v:.2f}"
+
+
+def fmt_tokens(v) -> str:
+    try:
+        v = float(v or 0)
+    except Exception:
+        return "?"
+    if v >= 1_000_000:
+        return f"{v / 1_000_000:.1f}M"
+    if v >= 10_000:
+        return f"{v / 10_000:.1f}万"
+    return str(int(v))
+
+
+def fmt_num(v) -> str:
+    try:
+        return f"{round(float(v or 0), 2):g}"
+    except Exception:
+        return str(v)
+
+
+def acct_status(a: dict) -> str:
+    if a.get("disabled"):
+        return "已停用"
+    if a.get("needs_relogin"):
+        return "需重登"
+    if a.get("is_expired"):
+        return "已过期"
+    if a.get("cooling"):
+        return "冷却 " + fmt_dur(a.get("cool_remaining_sec") or 0)
+    rl = a.get("rate_limited_models") or []
+    if rl:
+        return "限流:" + ",".join(str(x) for x in rl)[:24]
+    return "正常"
+
+
+def find_account(panel: Panel, ident: str) -> dict:
+    data = panel.get("/api/accounts")
+    accts = data.get("accounts") or []
+    for a in accts:
+        if a.get("file") == ident or a.get("uid") == ident:
+            return a
+    if len(ident) >= 4:
+        matches = [a for a in accts if str(a.get("uid") or "").startswith(ident)]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            raise UserError(f"'{ident}' 匹配到多个账号: " + ", ".join(str(a.get("nickname") or a.get("uid", "")[:8]) for a in matches))
+    by_nick = [a for a in accts if (a.get("nickname") or "") == ident]
+    if len(by_nick) == 1:
+        return by_nick[0]
+    if len(by_nick) > 1:
+        raise UserError(f"昵称 '{ident}' 不唯一，请改用 ID（uid 前 8 位）")
+    raise UserError(f"找不到账号 '{ident}'（用 `wb accounts` 看可用 ID / 昵称 / 文件名）")
+
+
+def emit_action(data, args, who: str = "") -> int:
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return EXIT_OK if not (isinstance(data, dict) and data.get("ok") is False) else EXIT_ERR
+    if isinstance(data, dict) and ("message" in data or "ok" in data):
+        ok = data.get("ok")
+        msg = data.get("message") or ("成功" if ok is not False else "失败")
+        mark = "✗" if ok is False else "✓"
+        prefix = f"{who}: " if who else ""
+        print(f"{mark} {prefix}{msg}")
+        return EXIT_OK if ok is not False else EXIT_ERR
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+    return EXIT_OK
+
+
+# ───────────────────────────── 终端二维码（纯 Python，无需依赖） ─────────────────────────────
+# byte 模式 QR 编码：自动选版本 / 纠错等级 / 掩码。算法与 nayuki QR Code generator 一致。
+
+_QR_ECC_PER_BLOCK = [
+    [-1, 7, 10, 15, 20, 26, 18, 20, 24, 30, 18, 20, 24, 26, 30, 22, 24, 28, 30, 28, 28, 28, 28, 30, 30, 26, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30],
+    [-1, 10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26, 26, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28],
+    [-1, 13, 22, 18, 26, 18, 24, 18, 22, 20, 24, 28, 26, 24, 20, 30, 24, 28, 28, 26, 30, 28, 30, 30, 30, 30, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30],
+    [-1, 17, 28, 22, 16, 22, 28, 26, 26, 24, 28, 24, 28, 22, 24, 24, 30, 28, 28, 26, 28, 30, 24, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30],
+]
+_QR_NUM_BLOCKS = [
+    [-1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 4, 4, 4, 4, 4, 6, 6, 6, 6, 7, 8, 8, 9, 9, 10, 12, 12, 12, 13, 14, 15, 16, 17, 18, 19, 19, 20, 21, 22, 24, 25],
+    [-1, 1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16, 17, 17, 18, 20, 21, 23, 25, 26, 28, 29, 31, 33, 35, 37, 38, 40, 43, 45, 47, 49],
+    [-1, 1, 1, 2, 2, 4, 4, 6, 6, 8, 8, 8, 10, 12, 16, 12, 17, 16, 18, 21, 20, 23, 23, 25, 27, 29, 34, 34, 35, 38, 40, 43, 45, 48, 51, 53, 56, 59, 62, 65, 68],
+    [-1, 1, 1, 2, 4, 4, 4, 5, 6, 8, 8, 11, 11, 16, 16, 18, 16, 19, 21, 25, 25, 25, 34, 30, 32, 35, 37, 40, 42, 45, 48, 51, 54, 57, 60, 63, 66, 70, 74, 77, 81],
+]
+_QR_ECC_ORDINAL = {"L": 0, "M": 1, "Q": 2, "H": 3}
+_QR_ECC_FORMAT_BITS = {"L": 1, "M": 0, "Q": 3, "H": 2}
+
+
+def _qr_raw_modules(ver: int) -> int:
+    result = (16 * ver + 128) * ver + 64
+    if ver >= 2:
+        num_align = ver // 7 + 2
+        result -= (25 * num_align - 10) * num_align - 55
+        if ver >= 7:
+            result -= 36
+    return result
+
+
+def _qr_data_codewords(ver: int, ecl: str) -> int:
+    i = _QR_ECC_ORDINAL[ecl]
+    return _qr_raw_modules(ver) // 8 - _QR_ECC_PER_BLOCK[i][ver] * _QR_NUM_BLOCKS[i][ver]
+
+
+def _qr_rs_multiply(x: int, y: int) -> int:
+    z = 0
+    for i in range(7, -1, -1):
+        z = (z << 1) ^ ((z >> 7) * 0x11D)
+        z ^= ((y >> i) & 1) * x
+    return z
+
+
+def _qr_rs_divisor(degree: int):
+    result = [0] * (degree - 1) + [1]
+    root = 1
+    for _ in range(degree):
+        for j in range(len(result)):
+            result[j] = _qr_rs_multiply(result[j], root)
+            if j + 1 < len(result):
+                result[j] ^= result[j + 1]
+        root = _qr_rs_multiply(root, 2)
+    return result
+
+
+def _qr_rs_remainder(data, divisor):
+    result = [0] * len(divisor)
+    for b in data:
+        factor = b ^ result[0]
+        result = result[1:] + [0]
+        for i in range(len(result)):
+            result[i] ^= _qr_rs_multiply(divisor[i], factor)
+    return result
+
+
+def _qr_alignment_positions(version: int, size: int):
+    if version == 1:
+        return []
+    num_align = version // 7 + 2
+    denom = 2 * num_align - 2
+    step = 26 if version == 32 else 2 * ((4 * version + 4 + denom - 1) // denom)
+    result = [6]
+    pos = size - 7
+    while len(result) < num_align:
+        result.insert(1, pos)
+        pos -= step
+    return result
+
+
+def _qr_add_ecc_and_interleave(data, version: int, ecl: str):
+    idx = _QR_ECC_ORDINAL[ecl]
+    num_blocks = _QR_NUM_BLOCKS[idx][version]
+    block_ecc_len = _QR_ECC_PER_BLOCK[idx][version]
+    raw_codewords = _qr_raw_modules(version) // 8
+    num_short_blocks = num_blocks - raw_codewords % num_blocks
+    short_block_len = raw_codewords // num_blocks
+    blocks = []
+    rs_div = _qr_rs_divisor(block_ecc_len)
+    k = 0
+    for i in range(num_blocks):
+        dat_len = short_block_len - block_ecc_len + (0 if i < num_short_blocks else 1)
+        dat = list(data[k:k + dat_len])
+        k += dat_len
+        ecc = _qr_rs_remainder(dat, rs_div)
+        if i < num_short_blocks:
+            dat.append(0)
+        blocks.append(dat + ecc)
+    out = []
+    for e in range(len(blocks[0])):
+        for j in range(num_blocks):
+            if e != short_block_len - block_ecc_len or j >= num_short_blocks:
+                out.append(blocks[j][e])
+    return out
+
+
+def _qr_finder_count(hist):
+    n = hist[1]
+    core = n > 0 and hist[2] == n and hist[3] == n * 3 and hist[4] == n and hist[5] == n
+    return (1 if core and hist[0] >= n * 4 and hist[6] >= n else 0) + (
+        1 if core and hist[6] >= n * 4 and hist[0] >= n else 0
+    )
+
+
+def _qr_finder_add_history(hist, run, size):
+    if hist[0] == 0:
+        run += size
+    hist[1:] = hist[:-1]
+    hist[0] = run
+
+
+def _qr_finder_terminate(run_color, run, hist, size):
+    if run_color:
+        _qr_finder_add_history(hist, run, size)
+        run = 0
+    run += size
+    _qr_finder_add_history(hist, run, size)
+    return _qr_finder_count(hist)
+
+
+def _qr_penalty(modules, size: int) -> int:
+    result = 0
+    for y in range(size):
+        run_color = False
+        run = 0
+        hist = [0] * 7
+        for x in range(size):
+            if modules[y][x] == run_color:
+                run += 1
+                if run == 5:
+                    result += 3
+                elif run > 5:
+                    result += 1
+            else:
+                _qr_finder_add_history(hist, run, size)
+                if not run_color:
+                    result += _qr_finder_count(hist) * 40
+                run_color = modules[y][x]
+                run = 1
+        result += _qr_finder_terminate(run_color, run, hist, size) * 40
+    for x in range(size):
+        run_color = False
+        run = 0
+        hist = [0] * 7
+        for y in range(size):
+            if modules[y][x] == run_color:
+                run += 1
+                if run == 5:
+                    result += 3
+                elif run > 5:
+                    result += 1
+            else:
+                _qr_finder_add_history(hist, run, size)
+                if not run_color:
+                    result += _qr_finder_count(hist) * 40
+                run_color = modules[y][x]
+                run = 1
+        result += _qr_finder_terminate(run_color, run, hist, size) * 40
+    for y in range(size - 1):
+        for x in range(size - 1):
+            c = modules[y][x]
+            if c == modules[y][x + 1] == modules[y + 1][x] == modules[y + 1][x + 1]:
+                result += 3
+    dark = sum(1 for row in modules for c in row if c)
+    total = size * size
+    k = (abs(dark * 20 - total * 10) + total - 1) // total - 1
+    return result + k * 10
+
+
+def qr_matrix(payload: bytes, ecl: str = "M"):
+    """返回 QR 模块矩阵（list[list[bool]]，True = 深色）。"""
+    version = None
+    for v in range(1, 41):
+        cc = 8 if v <= 9 else 16
+        if 4 + cc + 8 * len(payload) <= 8 * _qr_data_codewords(v, ecl):
+            version = v
+            break
+    if version is None:
+        raise UserError("二维码内容过长")
+    bits_len = 4 + (8 if version <= 9 else 16) + 8 * len(payload)
+    for cand in ("M", "Q", "H"):
+        if _QR_ECC_ORDINAL[cand] > _QR_ECC_ORDINAL[ecl] and bits_len <= 8 * _qr_data_codewords(version, cand):
+            ecl = cand
+
+    bits = []
+
+    def append(val, n):
+        for i in range(n - 1, -1, -1):
+            bits.append((val >> i) & 1)
+
+    append(4, 4)  # byte mode
+    append(len(payload), 8 if version <= 9 else 16)
+    for b in payload:
+        append(b, 8)
+    cap = 8 * _qr_data_codewords(version, ecl)
+    append(0, min(4, cap - len(bits)))
+    append(0, (8 - len(bits) % 8) % 8)
+    pad = 0xEC
+    while len(bits) < cap:
+        append(pad, 8)
+        pad ^= 0xFD  # 0xEC <-> 0x11
+    data = []
+    for i in range(0, len(bits), 8):
+        byte = 0
+        for j in range(8):
+            byte = (byte << 1) | bits[i + j]
+        data.append(byte)
+    codewords = _qr_add_ecc_and_interleave(data, version, ecl)
+
+    size = version * 4 + 17
+    modules = [[False] * size for _ in range(size)]
+    is_func = [[False] * size for _ in range(size)]
+
+    def set_func(x, y, dark):
+        modules[y][x] = dark
+        is_func[y][x] = True
+
+    for i in range(size):
+        set_func(6, i, i % 2 == 0)
+        set_func(i, 6, i % 2 == 0)
+
+    def draw_finder(cx, cy):
+        for dy in range(-4, 5):
+            for dx in range(-4, 5):
+                dist = max(abs(dx), abs(dy))
+                xx, yy = cx + dx, cy + dy
+                if 0 <= xx < size and 0 <= yy < size:
+                    set_func(xx, yy, dist != 2 and dist != 4)
+
+    draw_finder(3, 3)
+    draw_finder(size - 4, 3)
+    draw_finder(3, size - 4)
+
+    positions = _qr_alignment_positions(version, size)
+    n_pos = len(positions)
+    for i in range(n_pos):
+        for j in range(n_pos):
+            if (i == 0 and j == 0) or (i == 0 and j == n_pos - 1) or (i == n_pos - 1 and j == 0):
+                continue
+            cx, cy = positions[i], positions[j]
+            for dy in range(-2, 3):
+                for dx in range(-2, 3):
+                    set_func(cx + dx, cy + dy, max(abs(dx), abs(dy)) != 1)
+
+    def draw_format(mask):
+        data_f = (_QR_ECC_FORMAT_BITS[ecl] << 3) | mask
+        rem = data_f
+        for _ in range(10):
+            rem = (rem << 1) ^ ((rem >> 9) * 0x537)
+        bits_f = (data_f << 10 | rem) ^ 0x5412
+
+        def bit(i):
+            return (bits_f >> i) & 1 != 0
+
+        for i in range(6):
+            set_func(8, i, bit(i))
+        set_func(8, 7, bit(6))
+        set_func(8, 8, bit(7))
+        set_func(7, 8, bit(8))
+        for i in range(9, 15):
+            set_func(14 - i, 8, bit(i))
+        for i in range(8):
+            set_func(size - 1 - i, 8, bit(i))
+        for i in range(8, 15):
+            set_func(8, size - 15 + i, bit(i))
+        set_func(8, size - 8, True)
+
+    draw_format(0)
+
+    if version >= 7:
+        rem = version
+        for _ in range(12):
+            rem = (rem << 1) ^ ((rem >> 11) * 0x1F25)
+        bits_v = version << 12 | rem
+        for i in range(18):
+            b = (bits_v >> i) & 1 != 0
+            a = size - 11 + i % 3
+            c = i // 3
+            set_func(a, c, b)
+            set_func(c, a, b)
+
+    i_bit = 0
+    right = size - 1
+    while right >= 1:
+        if right == 6:
+            right = 5
+        for vert in range(size):
+            for j in range(2):
+                x = right - j
+                upward = ((right + 1) & 2) == 0
+                y = size - 1 - vert if upward else vert
+                if not is_func[y][x] and i_bit < len(codewords) * 8:
+                    modules[y][x] = ((codewords[i_bit >> 3] >> (7 - (i_bit & 7))) & 1) != 0
+                    i_bit += 1
+        right -= 2
+
+    def apply_mask(mask):
+        for y in range(size):
+            for x in range(size):
+                if is_func[y][x]:
+                    continue
+                xy = x * y
+                if mask == 0:
+                    inv = (x + y) % 2 == 0
+                elif mask == 1:
+                    inv = y % 2 == 0
+                elif mask == 2:
+                    inv = x % 3 == 0
+                elif mask == 3:
+                    inv = (x + y) % 3 == 0
+                elif mask == 4:
+                    inv = (x // 3 + y // 2) % 2 == 0
+                elif mask == 5:
+                    inv = xy % 2 + xy % 3 == 0
+                elif mask == 6:
+                    inv = (xy % 2 + xy % 3) % 2 == 0
+                else:
+                    inv = ((x + y) % 2 + xy % 3) % 2 == 0
+                if inv:
+                    modules[y][x] = not modules[y][x]
+
+    best_mask, best_penalty = 0, None
+    for m in range(8):
+        apply_mask(m)
+        draw_format(m)
+        p = _qr_penalty(modules, size)
+        if best_penalty is None or p < best_penalty:
+            best_mask, best_penalty = m, p
+        apply_mask(m)
+    apply_mask(best_mask)
+    draw_format(best_mask)
+    return modules
+
+
+def qr_terminal_lines(text: str, ecc: str = "M", border: int = 4):
+    """把文本编码成终端里可扫的二维码行（ANSI 黑白半块，含 4 模块静区）。"""
+    modules = qr_matrix(text.encode("utf-8"), ecc)
+    size = len(modules)
+    width = size + border * 2
+    rows = [[False] * width for _ in range(border)]
+    for row in modules:
+        rows.append([False] * border + list(row) + [False] * border)
+    rows.extend([[False] * width for _ in range(border)])
+    if len(rows) % 2:
+        rows.append([False] * width)
+    lines = []
+    for i in range(0, len(rows), 2):
+        top, bot = rows[i], rows[i + 1]
+        segs = []
+        cur = None
+        for x in range(width):
+            code = (30 if top[x] else 97, 40 if bot[x] else 107)
+            if code != cur:
+                segs.append(f"\x1b[{code[0]};{code[1]}m")
+                cur = code
+            segs.append("▀")
+        segs.append("\x1b[0m")
+        lines.append("".join(segs))
+    return lines
+
+
+# ───────────────────────────── 只读命令 ─────────────────────────────
+
+
+def cmd_status(args):
+    panel = build_panel(args)
+    try:
+        health = panel.get("/api/healthz", auth=False)
+    except PanelDown as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        else:
+            print(f"面板  无法连接 {exc} —— 试试 `wb service start` 或打开菜单栏 WorkBuddy 应用")
+        return EXIT_DOWN
+    me = panel.get("/api/me")
+    accounts = panel.get("/api/accounts")
+    upstream = panel.get("/api/upstream/status")
+    stats = panel.get("/api/stats/summary")
+    keys = panel.get("/api/keys")
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "panel": {"healthy": bool(health), "url": panel.base},
+                    "me": me,
+                    "accounts": accounts,
+                    "upstream": upstream,
+                    "stats": stats,
+                    "keys": keys,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return EXIT_OK
+
+    accts = accounts.get("accounts") or []
+    total = accounts.get("total", len(accts))
+    normal = sum(1 for a in accts if acct_status(a) == "正常")
+    disabled = sum(1 for a in accts if a.get("disabled"))
+    cooling = sum(1 for a in accts if a.get("cooling"))
+    relogin = sum(1 for a in accts if a.get("needs_relogin"))
+    expired = sum(1 for a in accts if a.get("is_expired"))
+    credits = sum(a.get("credits") or 0 for a in accts)
+
+    print(f"面板  {'运行中' if health else '异常'} · 用户 {me.get('username')}({me.get('role')}) · {panel.base}")
+    print(
+        f"上游  {'已连接' if upstream.get('connected') else '未连接'} · 账号 {upstream.get('total', 0)}"
+        f" · 健康 {upstream.get('healthy', 0)} · 冷却 {upstream.get('cooling', 0)} · 禁用 {upstream.get('disabled', 0)}"
+    )
+    print(
+        f"账号  {total} 个 · 正常 {normal} · 停用 {disabled} · 冷却 {cooling} · 需重登 {relogin} · 过期 {expired}"
+        f" · 积分合计 {credits}"
+    )
+    print(
+        f"今日  请求 {stats.get('today_requests', 0)} · {fmt_tokens(stats.get('today_tokens'))} tokens"
+        f" · {fmt_cost(stats.get('today_cost'))} · {fmt_num(stats.get('today_credit'))} 积分"
+    )
+    print(
+        f"累计  请求 {stats.get('total_requests', 0)} · {fmt_tokens(stats.get('total_tokens'))} tokens"
+        f" · {fmt_cost(stats.get('total_cost'))} · {fmt_num(stats.get('total_credit'))} 积分"
+    )
+    if stats.get("top_model"):
+        print(f"主力  {stats.get('top_model')} · 活跃密钥 {stats.get('active_keys', 0)}")
+    uh = stats.get("usage_health") or {}
+    if uh.get("ok") is False:
+        print(f"⚠ 用量统计异常: {uh.get('detail') or '未知原因'}")
+    k_enabled = sum(1 for k in keys if k.get("enabled"))
+    print(f"密钥  {len(keys)} 个（启用 {k_enabled}）")
+    return EXIT_OK
+
+
+def cmd_doctor(args):
+    panel = build_panel(args)
+    checks = []
+
+    def add(level, name, detail):
+        checks.append({"level": level, "name": name, "detail": detail})
+
+    def finish():
+        fails = sum(1 for c in checks if c["level"] == "FAIL")
+        warns = sum(1 for c in checks if c["level"] == "WARN")
+        oks = sum(1 for c in checks if c["level"] == "OK")
+        if args.json:
+            print(json.dumps({"ok": fails == 0, "checks": checks}, ensure_ascii=False, indent=2))
+        else:
+            for c in checks:
+                print(f"[{c['level']:4}] {c['name']}  {c['detail']}")
+            print(f"结果: {oks} 通过, {warns} 警告, {fails} 失败")
+        return EXIT_OK if fails == 0 else EXIT_ERR
+
+    try:
+        panel.get("/api/healthz", auth=False)
+        add("OK", "面板", f"{panel.base} 已响应")
+    except PanelDown as exc:
+        add("FAIL", "面板", f"无法连接 {exc} —— 试试 `wb service start` 或打开菜单栏 WorkBuddy 应用")
+        return finish()
+
+    try:
+        me = panel.get("/api/me")
+        add("OK", "登录", f"{me.get('username')} ({me.get('role')})")
+    except (AuthError, ApiError) as exc:
+        add("FAIL", "登录", f"{exc}")
+        return finish()
+
+    try:
+        up = panel.get("/api/upstream/status")
+        if up.get("connected"):
+            add(
+                "OK",
+                "上游",
+                f"已连接 · 账号 {up.get('total', 0)} · 健康 {up.get('healthy', 0)}"
+                f" · 冷却 {up.get('cooling', 0)} · 禁用 {up.get('disabled', 0)}",
+            )
+            if up.get("healthy", 0) < up.get("total", 0):
+                add("WARN", "上游健康", f"{up.get('total')} 个账号里只有 {up.get('healthy')} 个健康")
+        else:
+            add("FAIL", "上游", "未连接 —— 试试 `wb restart --yes`，再看 `wb logs upstream`")
+    except Exception as exc:
+        add("FAIL", "上游", f"查询失败: {exc}")
+
+    try:
+        data = panel.get("/api/accounts")
+        accts = data.get("accounts") or []
+        if not accts:
+            add("FAIL", "账号", "没有账号 —— 在面板「账号」页扫码添加")
+        else:
+            bad = [
+                f"{a.get('nickname') or str(a.get('uid') or '')[:8]}:{acct_status(a)}"
+                for a in accts
+                if acct_status(a) != "正常"
+            ]
+            if bad:
+                add("WARN", "账号", f"{len(accts)} 个 · 异常 {len(bad)}: " + "，".join(bad[:8]))
+            else:
+                add("OK", "账号", f"{len(accts)} 个 · 全部正常")
+    except Exception as exc:
+        add("FAIL", "账号", f"查询失败: {exc}")
+
+    try:
+        st = panel.get("/api/stats/summary")
+        uh = st.get("usage_health") or {}
+        if uh.get("ok", True):
+            add("OK", "用量统计", "正常")
+        else:
+            add("WARN", "用量统计", str(uh.get("detail") or "异常"))
+        f = st.get("failures") or {}
+        if (f.get("today_5xx") or 0) > 0 or (f.get("today_4xx") or 0) > 0:
+            add(
+                "WARN",
+                "请求失败",
+                f"今日 4xx {f.get('today_4xx', 0)} · 5xx {f.get('today_5xx', 0)}（看 `wb logs requests`）",
+            )
+    except Exception as exc:
+        add("WARN", "用量统计", f"查询失败: {exc}")
+
+    try:
+        keys = panel.get("/api/keys")
+        enabled = [k for k in keys if k.get("enabled")]
+        if enabled:
+            add("OK", "密钥", f"{len(keys)} 个（启用 {len(enabled)}）")
+        else:
+            add("WARN", "密钥", "没有启用的 API Key")
+    except Exception as exc:
+        add("WARN", "密钥", f"查询失败: {exc}")
+
+    return finish()
+
+
+def cmd_accounts_list(args):
+    panel = build_panel(args)
+    data = panel.get("/api/accounts")
+    accts = data.get("accounts") or []
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    if not accts:
+        print("没有账号。在面板「账号」页扫码添加。")
+        return EXIT_OK
+    rows = []
+    for i, a in enumerate(accts, 1):
+        rows.append(
+            [
+                str(i),
+                str(a.get("uid") or "")[:8],
+                a.get("nickname") or "-",
+                acct_status(a),
+                str(a.get("credits", 0)),
+                "✓" if a.get("checkin_today") else "-",
+                (a.get("note") or "-")[:16],
+            ]
+        )
+    print_table(["#", "ID", "昵称", "状态", "积分", "签到", "备注"], rows)
+    print(f"共 {data.get('total', len(accts))} 个账号 · <id> 可填 ID（uid 前 8 位）、昵称或文件名")
+    return EXIT_OK
+
+
+def cmd_accounts_show(args):
+    panel = build_panel(args)
+    a = find_account(panel, args.ident)
+    if args.json:
+        print(json.dumps(a, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    lines = [
+        ("昵称", a.get("nickname") or "-"),
+        ("uid", a.get("uid") or "-"),
+        ("文件", a.get("file") or "-"),
+        ("状态", acct_status(a)),
+        ("积分", str(a.get("credits", 0))),
+        ("版本", f"{a.get('realm') or '-'} · {a.get('domain') or '-'}"),
+        ("权重", str(a.get("weight", 0))),
+        ("备注", a.get("note") or "-"),
+        ("加入时间", fmt_ts(a.get("added_at"))),
+        (
+            "过期时间",
+            f"{fmt_ts(a.get('expires_at'))}（剩余 {fmt_dur(a.get('remain_seconds'))}）",
+        ),
+        ("上次成功", fmt_ts(a.get("last_success"), "%Y-%m-%d %H:%M:%S")),
+        ("连续失败", f"{a.get('consecutive_fails', 0)} · 熔断 {a.get('breaker_fails', 0)}"),
+        ("今日签到", fmt_ts(a.get("checkin_today")) if a.get("checkin_today") else "未签到"),
+        ("成功次数", str(a.get("success_count", 0))),
+        ("代理", a.get("proxy") or "-"),
+    ]
+    if a.get("disabled_reason"):
+        lines.append(("停用原因", a.get("disabled_reason")))
+    for k, v in lines:
+        print(f"{pad(k, 10)} {v}")
+    if a.get("last_err") and not str(a.get("last_err")).startswith("0001-01-01"):
+        print(f"{pad('最近错误', 10)} {fmt_ts(a.get('last_err'), '%Y-%m-%d %H:%M:%S')}")
+    return EXIT_OK
+
+
+def cmd_accounts_refresh_credits(args):
+    panel = build_panel(args)
+    force = "false" if args.cached else "true"
+    data = panel.post("/api/accounts/refresh-credits", params={"force": force}, timeout=120)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    names = {}
+    try:
+        for a in panel.get("/api/accounts").get("accounts") or []:
+            names[a.get("uid")] = a.get("nickname") or str(a.get("uid") or "")[:8]
+    except Exception:
+        pass
+    print(f"刷新积分: 成功 {data.get('succeeded', 0)}/{data.get('total', 0)}")
+    meta = data.get("meta") or {}
+    for uid, cr in (data.get("credits") or {}).items():
+        m = meta.get(uid) or {}
+        tag = ""
+        if m.get("cached"):
+            tag = f"（缓存 {m.get('cache_age', '?')} 秒前）"
+        elif m.get("message"):
+            tag = f"（{m.get('message')}）"
+        print(f"  {names.get(uid, str(uid)[:8])}  {cr} 积分 {tag}")
+    for uid, m in meta.items():
+        if isinstance(m, dict) and m.get("error"):
+            print(f"  {names.get(uid, str(uid)[:8])}  失败: {m.get('error')}")
+    return EXIT_OK
+
+
+def cmd_accounts_checkin(args):
+    panel = build_panel(args)
+    a = find_account(panel, args.ident)
+    data = panel.post(f"/api/accounts/{urllib.parse.quote(a['file'])}/checkin", timeout=60)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    ok = data.get("ok", True) is not False and data.get("code") in (None, 0, 10001)
+    print(f"{'✓' if ok else '✗'} {a.get('nickname')}: {data.get('message', data)}")
+    return EXIT_OK if ok else EXIT_ERR
+
+
+def cmd_accounts_checkin_all(args):
+    panel = build_panel(args)
+    data = panel.post("/api/accounts/checkin-all", timeout=120)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    skipped = (data.get("skipped") or 0) + (data.get("skip_tasks") or 0)
+    print(
+        f"签到完成: 共 {data.get('total', 0)} · 成功 {data.get('succeeded', 0)}"
+        f" · 今日已签 {data.get('already', 0)} · 跳过 {skipped}"
+    )
+    for r in data.get("results") or []:
+        tag = "✓" if r.get("ok") else ("-" if r.get("skipped") else "✗")
+        print(f"  {tag} {r.get('nickname', '?')}: {r.get('message', '')}")
+    return EXIT_OK
+
+
+def cmd_accounts_clear_cooling(args):
+    panel = build_panel(args)
+    a = find_account(panel, args.ident)
+    data = panel.post(f"/api/accounts/{urllib.parse.quote(a['file'])}/clear-cooling", timeout=120)
+    return emit_action(data, args, a.get("nickname") or "")
+
+
+def cmd_accounts_force_cooling(args):
+    if not args.yes:
+        raise UserError("force-cooling 会让账号退出轮换一段时间；确认请加 --yes")
+    panel = build_panel(args)
+    a = find_account(panel, args.ident)
+    body = {"reason": args.reason or "wb cli 手动冷却"}
+    if args.until:
+        body["until"] = args.until
+    else:
+        body["duration_seconds"] = args.seconds
+    data = panel.post(f"/api/accounts/{urllib.parse.quote(a['file'])}/force-cooling", body=body, timeout=60)
+    return emit_action(data, args, a.get("nickname") or "")
+
+
+def _set_disabled(args, disabled: bool):
+    if disabled and not args.yes:
+        raise UserError("disable 会让账号退出转发；确认请加 --yes")
+    panel = build_panel(args)
+    a = find_account(panel, args.ident)
+    body = {"disabled": disabled, "reload": True}
+    if getattr(args, "reason", None):
+        body["reason"] = args.reason
+    data = panel.post(f"/api/accounts/{urllib.parse.quote(a['file'])}/disabled", body=body, timeout=60)
+    return emit_action(data, args, a.get("nickname") or "")
+
+
+def cmd_accounts_disable(args):
+    return _set_disabled(args, True)
+
+
+def cmd_accounts_enable(args):
+    return _set_disabled(args, False)
+
+
+def cmd_accounts_login(args):
+    """扫码登录：发起 /api/auth/start → 终端二维码 → 轮询 /api/auth/poll 到终态。"""
+    panel = build_panel(args)
+    body = {}
+    if args.realm:
+        body["realm"] = args.realm
+    if args.region:
+        body["region"] = args.region
+    target = None
+    if args.uid:
+        target = find_account(panel, args.uid)
+        body["uid"] = target.get("uid")
+    data = panel.post("/api/auth/start", body=body, timeout=60)
+    state = data.get("state")
+    auth_url = data.get("authUrl") or ""
+    if not state:
+        raise ApiError(502, data)
+    realm = data.get("realm") or args.realm or "cn"
+
+    if args.json:
+        pass
+    else:
+        if target:
+            print(f"重登账号: {target.get('nickname') or '-'} ({target.get('uid')})")
+        print(f"扫码登录（{realm}）—— 用手机扫码，5 分钟内有效：")
+        if not args.no_qr and sys.stdout.isatty() and auth_url:
+            try:
+                for line in qr_terminal_lines(auth_url):
+                    print(line)
+            except Exception as exc:  # 二维码画不出来不影响流程，还有 authUrl
+                print(f"（终端二维码生成失败: {exc}）")
+        if auth_url:
+            print(f"authUrl: {auth_url}")
+        if args.no_qr or not sys.stdout.isatty():
+            print("（终端不是 TTY 或已禁用二维码：请复制 authUrl 扫码/打开）")
+
+    if args.no_wait:
+        if args.json:
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+        else:
+            print(f"state: {state}（之后可轮询: wb api GET \"/api/auth/poll?state={state}\"）")
+        return EXIT_OK
+
+    if not args.json:
+        print("等待扫码…（Ctrl-C 取消）", flush=True)
+    deadline = time.time() + args.timeout
+    errs = 0
+    last = None
+    while time.time() < deadline:
+        time.sleep(2)
+        params = {"state": state}
+        if args.realm:
+            params["realm"] = args.realm
+        if args.region:
+            params["region"] = args.region
+        try:
+            res = panel.get("/api/auth/poll", params=params, timeout=30)
+            errs = 0
+        except (ApiError, PanelDown) as exc:
+            errs += 1
+            if errs >= 3:
+                raise
+            continue
+        last = res
+        status = res.get("status")
+        if status == "waiting":
+            continue
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return EXIT_OK if status == "success" else EXIT_ERR
+        if status == "success":
+            who = res.get("nickname") or res.get("uid") or ""
+            extra = f" · {res.get('file')}" if res.get("file") else ""
+            print(f"✓ 登录成功: {who}（{res.get('uid')}）{extra}")
+            if res.get("updated"):
+                print("  （已更新该账号的凭证）")
+            rv = res.get("revive")
+            if isinstance(rv, dict) and rv.get("ok") is False:
+                print(f"  ⚠ 重登后解除禁用未成功: {rv.get('message') or ''}（可试 `wb accounts enable <id>`）")
+            return EXIT_OK
+        messages = {
+            "expired": "二维码已过期（5 分钟），请重新执行 `wb accounts login`",
+            "invalid": "登录会话已失效，请重新执行 `wb accounts login`",
+            "realm_mismatch": f"版本不一致：expected {res.get('expected')} got {res.get('got')}",
+            "account_mismatch": (
+                f"扫到的账号不是要重登的账号：扫到 {res.get('nickname') or res.get('uid')}，"
+                f"期望 {res.get('expected_name') or res.get('expected_uid')}（请重新扫码）"
+            ),
+        }
+        print(f"✗ {messages.get(status, res.get('message') or f'登录失败: status={status}')}")
+        return EXIT_ERR
+    if args.json:
+        print(json.dumps(last or {"status": "timeout"}, ensure_ascii=False))
+    else:
+        print(f"✗ 等待超时（{args.timeout} 秒），二维码可能已过期；请重试 `wb accounts login`")
+    return EXIT_ERR
+
+
+def cmd_accounts_note(args):
+    panel = build_panel(args)
+    a = find_account(panel, args.ident)
+    note = " ".join(args.text).strip()
+    data = panel.put(f"/api/accounts/{urllib.parse.quote(a['file'])}/note", body={"note": note})
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    who = a.get("nickname") or str(a.get("uid") or "")[:8]
+    if data.get("note"):
+        print(f"✓ {who}: 备注已设为「{data.get('note')}」")
+    else:
+        print(f"✓ {who}: 备注已清除")
+    return EXIT_OK
+
+
+def cmd_accounts_credits(args):
+    panel = build_panel(args)
+    a = find_account(panel, args.ident)
+    data = panel.get(f"/api/accounts/{urllib.parse.quote(a['file'])}/credits", timeout=60)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    who = a.get("nickname") or str(a.get("uid") or "")[:8]
+    if data.get("ok"):
+        tag = f"（缓存 {data.get('cache_age', '?')} 秒前）" if data.get("cached") else "（实时）"
+        print(f"✓ {who}: {data.get('credits')} 积分 {tag}")
+    else:
+        print(f"✗ {who}: {data.get('message') or '查询失败'}")
+    for e in data.get("expiries") or []:
+        print(f"  到期 {fmt_ts(e.get('at'))}  +{e.get('amount')} 积分")
+    return EXIT_OK if data.get("ok") else EXIT_ERR
+
+
+def cmd_accounts_delete(args):
+    if not args.yes:
+        raise UserError("删除账号不可恢复（凭证与备注都会丢失）；确认请加 --yes")
+    panel = build_panel(args)
+    a = find_account(panel, args.ident)
+    data = panel.delete(f"/api/accounts/{urllib.parse.quote(a['file'])}")
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    print(f"✓ 已删除账号 {a.get('nickname') or ''}（{a.get('uid')}）")
+    return EXIT_OK
+
+
+def cmd_accounts_export(args):
+    panel = build_panel(args)
+    raw = panel.download("/api/accounts/export", timeout=120)
+    out = args.out
+    if out == "-":
+        sys.stdout.buffer.write(raw)
+        return EXIT_OK
+    if not out:
+        out = f"workbuddy-accounts-{time.strftime('%Y%m%d-%H%M%S')}.zip"
+    with open(out, "wb") as fh:
+        fh.write(raw)
+    print(f"✓ 已导出 {len(raw)} 字节 → {os.path.abspath(out)}")
+    return EXIT_OK
+
+
+def cmd_accounts_test(args):
+    panel = build_panel(args)
+    a = find_account(panel, args.ident)
+    data = panel.post(f"/api/accounts/{urllib.parse.quote(a['file'])}/test", timeout=90)
+    return emit_action(data, args, a.get("nickname") or "")
+
+
+def cmd_accounts_refresh(args):
+    if not args.yes:
+        raise UserError("refresh 会真的去续期 accessToken 并重载上游；确认请加 --yes")
+    panel = build_panel(args)
+    a = find_account(panel, args.ident)
+    data = panel.post(f"/api/accounts/{urllib.parse.quote(a['file'])}/refresh", timeout=120)
+    return emit_action(data, args, a.get("nickname") or "")
+
+
+# ───────────────────────────── keys ─────────────────────────────
+
+
+def cmd_keys_list(args):
+    panel = build_panel(args)
+    keys = panel.get("/api/keys")
+    if args.json:
+        print(json.dumps(keys, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    if not keys:
+        print("还没有 API Key。`wb keys create <名称>` 创建一个。")
+        return EXIT_OK
+    rows = []
+    for k in keys:
+        used = fmt_tokens(k.get("used_tokens"))
+        quota = f"/{fmt_tokens(k.get('quota'))}" if k.get("quota") else ""
+        credit = fmt_num(k.get("used_credit"))
+        qcredit = f"/{fmt_num(k.get('quota_credit'))}" if k.get("quota_credit") else ""
+        rows.append(
+            [
+                str(k.get("id")),
+                k.get("name") or "-",
+                k.get("prefix") or "-",
+                "启用" if k.get("enabled") else "禁用",
+                used + quota,
+                credit + qcredit,
+                fmt_ts(k.get("expires_at"), "%m-%d %H:%M") if k.get("expires_at") else "永不过期",
+                fmt_ts(k.get("last_used_at"), "%m-%d %H:%M") if k.get("last_used_at") else "-",
+            ]
+        )
+    print_table(["ID", "名称", "前缀", "状态", "tokens", "积分", "到期", "最近使用"], rows)
+    print(f"共 {len(keys)} 个密钥")
+    return EXIT_OK
+
+
+def cmd_keys_create(args):
+    panel = build_panel(args)
+    body = {"name": args.name}
+    if args.quota_credit is not None:
+        body["quota_credit"] = args.quota_credit
+    if args.quota_tokens is not None:
+        body["quota"] = args.quota_tokens
+    if args.daily_quota is not None:
+        body["daily_quota"] = args.daily_quota
+    if args.expires_days:
+        body["expires_at"] = int(time.time()) + args.expires_days * 86400
+    if args.models:
+        body["models"] = [m.strip() for m in args.models.split(",") if m.strip()]
+    if args.realm:
+        body["realm"] = args.realm
+    if args.max_ips is not None:
+        body["max_ips"] = args.max_ips
+    data = panel.post("/api/keys", body=body)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    print(f"已创建密钥 #{data.get('id')} 「{data.get('name')}」")
+    print(f"密钥: {data.get('key')}")
+    print("（明文只显示这一次，请妥善保存）")
+    return EXIT_OK
+
+
+def cmd_keys_delete(args):
+    if not args.yes:
+        raise UserError("删除密钥会让使用它的客户端立即失效；确认请加 --yes")
+    panel = build_panel(args)
+    data = panel.delete(f"/api/keys/{args.key_id}")
+    return emit_action(data, args)
+
+
+def _set_key_enabled(args, enabled: bool) -> int:
+    panel = build_panel(args)
+    data = panel.request("PATCH", f"/api/keys/{args.key_id}", body={"enabled": enabled})
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    name = data.get("name", "") if isinstance(data, dict) else ""
+    print(f"✓ 密钥 #{args.key_id}「{name}」已{'启用' if enabled else '停用'}")
+    return EXIT_OK
+
+
+def cmd_keys_enable(args):
+    return _set_key_enabled(args, True)
+
+
+def cmd_keys_disable(args):
+    return _set_key_enabled(args, False)
+
+
+def cmd_keys_usage(args):
+    panel = build_panel(args)
+    k = panel.get(f"/api/keys/{args.key_id}/usage")
+    if args.json:
+        print(json.dumps(k, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    print(f"密钥 #{k.get('id')}「{k.get('name', '')}」 {k.get('prefix', '')} · {'启用' if k.get('enabled') else '禁用'}")
+    quota = k.get("quota") or 0
+    used = k.get("used_tokens") or 0
+    line = f"tokens  已用 {fmt_tokens(used)} / 额度 {fmt_tokens(quota) if quota else '不限'}"
+    if k.get("remaining_tokens") is not None:
+        line += f" · 剩余 {fmt_tokens(k.get('remaining_tokens'))}"
+    print(line)
+    qcredit = k.get("quota_credit") or 0
+    line = f"积分    已用 {fmt_num(k.get('used_credit'))} / 额度 {fmt_num(qcredit) if qcredit else '不限'}"
+    if k.get("remaining_credit") is not None:
+        line += f" · 剩余 {fmt_num(k.get('remaining_credit'))}"
+    print(line)
+    if k.get("daily_quota"):
+        line = f"每日    {fmt_tokens(k.get('daily_used_tokens'))} / {fmt_tokens(k.get('daily_quota'))}"
+        if k.get("daily_remaining_tokens") is not None:
+            line += f" · 剩余 {fmt_tokens(k.get('daily_remaining_tokens'))}"
+        print(line)
+    expires = fmt_ts(k.get("expires_at"), "%Y-%m-%d %H:%M") if k.get("expires_at") else "永不过期"
+    last = fmt_ts(k.get("last_used_at"), "%m-%d %H:%M") if k.get("last_used_at") else "-"
+    print(f"到期    {expires} · 最近使用 {last}")
+    return EXIT_OK
+
+
+def cmd_keys_reveal(args):
+    if not args.yes:
+        raise UserError("reveal 会显示密钥明文并记审计日志；确认请加 --yes")
+    panel = build_panel(args)
+    data = panel.post(f"/api/keys/{args.key_id}/reveal")
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    print(f"密钥 #{data.get('id')}「{data.get('name', '')}」: {data.get('key')}")
+    return EXIT_OK
+
+
+# ───────────────────────────── 模型映射 / 设置项 ─────────────────────────────
+
+
+def cmd_model_map_get(args):
+    panel = build_panel(args)
+    data = panel.get("/api/settings/model-map")
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    if not data:
+        print("模型映射为空。`wb model-map set 别名=目标模型` 添加一条。")
+        return EXIT_OK
+    print_table(["模型别名", "→ 目标模型"], [[str(k), str(v)] for k, v in data.items()])
+    return EXIT_OK
+
+
+def cmd_model_map_set(args):
+    panel = build_panel(args)
+    updates = {}
+    for pair in args.pairs:
+        if "=" not in pair:
+            raise UserError(f"格式应为 别名=目标模型：{pair}")
+        k, v = pair.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if not k or not v:
+            raise UserError(f"格式应为 别名=目标模型：{pair}")
+        updates[k] = v
+    cur = panel.get("/api/settings/model-map") or {}
+    merged = dict(cur)
+    merged.update(updates)
+    data = panel.post("/api/settings/model-map", body=merged)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    for k, v in updates.items():
+        print(f"✓ {k} → {v}")
+    return EXIT_OK
+
+
+def cmd_model_map_unset(args):
+    panel = build_panel(args)
+    cur = panel.get("/api/settings/model-map") or {}
+    for k in args.keys:
+        if k in cur:
+            cur.pop(k, None)
+    data = panel.post("/api/settings/model-map", body=cur)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    for k in args.keys:
+        print(f"✓ 已删除映射 {k}")
+    return EXIT_OK
+
+
+SETTINGS_SECTIONS = {
+    # name: (get_path, set_method, set_path, 说明)
+    "upstream": ("/api/settings/upstream", "POST", "/api/settings/upstream", "上游配置"),
+    "pricing": ("/api/settings/pricing", "PUT", "/api/settings/pricing", "计费价目覆盖（传 null 恢复默认）"),
+    "gateway-cors": ("/api/settings/gateway-cors", "PUT", "/api/settings/gateway-cors", "网关 CORS 白名单"),
+    "auto-update": ("/api/settings/auto-update", "PUT", "/api/settings/auto-update", "自动更新配置"),
+    "github-mirror": ("/api/settings/github-mirror", "PUT", "/api/settings/github-mirror", 'GitHub 镜像（{"mirror": "..."}）'),
+    "proxy": ("/api/settings/proxy", "PUT", "/api/settings/proxy", "账号出站代理设置"),
+    "proxy-pool": ("/api/settings/proxy-pool", "PUT", "/api/settings/proxy-pool", "代理池设置"),
+    "tap": ("/api/tap/config", "PUT", "/api/tap/config", "Tap 会话记录配置"),
+    "watchdog": ("/api/watchdog/config", "PUT", "/api/watchdog/config", "watchdog 配置"),
+    "security": ("/api/security/config", "POST", "/api/security/config", "安全 / 访问控制配置"),
+    "pg-sync": ("/api/settings/pg-sync", "POST", "/api/settings/pg-sync", "PostgreSQL 备份同步"),
+}
+
+
+def cmd_settings_list(args):
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    k: {"get": v[0], "set": f"{v[1]} {v[2]}", "desc": v[3]}
+                    for k, v in SETTINGS_SECTIONS.items()
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return EXIT_OK
+    print_table(
+        ["名称", "修改", "说明"],
+        [[k, f"{v[1]} {v[2]}", v[3]] for k, v in SETTINGS_SECTIONS.items()],
+    )
+    print("用法: wb settings get <名称> · wb settings set <名称> <JSON|@文件>")
+    print("模型映射用更顺手的 wb model-map；其余接口见 wb api")
+    return EXIT_OK
+
+
+def _settings_entry(name: str):
+    if name not in SETTINGS_SECTIONS:
+        raise UserError(f"未知设置项 '{name}'（可用: {', '.join(SETTINGS_SECTIONS)}）")
+    return SETTINGS_SECTIONS[name]
+
+
+def cmd_settings_get(args):
+    entry = _settings_entry(args.name)
+    panel = build_panel(args)
+    data = panel.get(entry[0])
+    print(json.dumps(data, ensure_ascii=False, indent=2) if data is not None else "null")
+    return EXIT_OK
+
+
+def cmd_settings_set(args):
+    entry = _settings_entry(args.name)
+    raw = args.value
+    if raw.startswith("@"):
+        with open(raw[1:], encoding="utf-8") as fh:
+            raw = fh.read()
+    try:
+        body = json.loads(raw)
+    except Exception as exc:
+        raise UserError(f"值必须是合法 JSON（或 @文件）: {exc}")
+    panel = build_panel(args)
+    data = panel.request(entry[1], entry[2], body=body, timeout=60)
+    print(json.dumps(data, ensure_ascii=False, indent=2) if data is not None else "null")
+    return EXIT_OK
+
+
+# ───────────────────────────── 签到 / 任务 ─────────────────────────────
+
+_TASK_NAMES = {"checkin": "签到", "compensation": "领补偿", "claim": "领奖", "full": "点亮+领奖"}
+_TASK_STATE_ZH = {"claimed": "已领取", "pending": "待处理", "skipped": "跳过", "failed": "失败"}
+
+
+def _print_task_run_summary(run: dict) -> None:
+    if run.get("running"):
+        started = run.get("started_at") or time.time()
+        print(f"任务执行  运行中 · mode {run.get('mode') or '-'} · target {run.get('target') or '-'} · 已跑 {fmt_dur(time.time() - started)}")
+    elif run.get("finished_at"):
+        dur = (run.get("finished_at") or 0) - (run.get("started_at") or 0)
+        print(
+            f"任务执行  空闲 · 上次 mode {run.get('mode') or '-'} · target {run.get('target') or '-'}"
+            f" · 开始 {fmt_ts(run.get('started_at'), '%m-%d %H:%M:%S')} · 耗时 {fmt_dur(dur)}"
+            f" · exit {run.get('exit_code')}" + (" · 超时" if run.get("timed_out") else "")
+        )
+    else:
+        print("任务执行  空闲（还没执行过）")
+    if run.get("error"):
+        print(f"错误: {run.get('error')}")
+    tasks = run.get("tasks") or []
+    if tasks:
+        counts = {}
+        for t in tasks:
+            st = t.get("state") or "?"
+            counts[st] = counts.get(st, 0) + 1
+        parts = [f"{_TASK_STATE_ZH.get(k, k)} {counts[k]}" for k in ("failed", "pending", "claimed", "skipped") if counts.get(k)]
+        print("任务摘要: " + " · ".join(parts))
+        for t in tasks:
+            st = _TASK_STATE_ZH.get(t.get("state"), t.get("state") or "?")
+            print(f"  [{st}] {t.get('code')}  {str(t.get('line') or '')[:90]}")
+    lines = run.get("lines") or []
+    if lines and (run.get("running") or not tasks):
+        tail = lines[-8:] if run.get("running") else lines[-15:]
+        print("输出尾部:" if not tasks else "输出尾部（最新）:")
+        for ln in tail:
+            print("  " + str(ln)[:120])
+
+
+def cmd_tasks_overview(args):
+    panel = build_panel(args)
+    plan = panel.get("/api/accounts/daily-plan")
+    sched = panel.get("/api/accounts/task-scheduler")
+    run = panel.get("/api/task-run")
+    claim_sched = panel.get("/api/task-claim-schedule")
+    refresh = panel.get("/api/accounts/refresh-plan")
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "daily_plan": plan,
+                    "task_scheduler": sched,
+                    "task_run": run,
+                    "claim_schedule": claim_sched,
+                    "refresh_plan": refresh,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return EXIT_OK
+    print(
+        "每日计划  "
+        + " · ".join(
+            f"{_TASK_NAMES.get(t, t)} {'开' if (plan.get(t) or {}).get('enabled') else '关'} @{(plan.get(t) or {}).get('hour', '?')}时"
+            for t in ("checkin", "compensation", "claim", "full")
+        )
+    )
+    up = sched.get("upstream") or {}
+    print(
+        "上游调度  "
+        + ("可用" if up.get("available") else "不可用")
+        + f" · 签到 {'开' if up.get('checkin') else '关'} · 活跃上报 {'开' if up.get('activity') else '关'}"
+    )
+    conflicts = sched.get("conflicts") or []
+    print("调度冲突  " + ("无" if not conflicts else "、".join(_TASK_NAMES.get(str(c), str(c)) for c in conflicts)))
+    print(
+        f"令牌刷新  计划{'开' if refresh.get('enabled') else '关'} · 每 {refresh.get('interval_days')} 天 @{refresh.get('hour')}时"
+        f" · 上次 {fmt_ts(refresh.get('last_run'), '%m-%d %H:%M')} · 下次 {fmt_ts(refresh.get('next_run'), '%m-%d %H:%M')}"
+    )
+    print(
+        f"定时领奖  {'开' if claim_sched.get('enabled') else '关'} · 整点 "
+        + (",".join(str(h) for h in claim_sched.get("hours") or []) or "-")
+        + " 时"
+    )
+    if run.get("running"):
+        print(f"任务执行  运行中 · mode {run.get('mode')} · target {run.get('target')}")
+    elif run.get("finished_at"):
+        print(
+            f"任务执行  空闲 · 上次 mode {run.get('mode')} · target {run.get('target')}"
+            f" · exit {run.get('exit_code')} · {fmt_ts(run.get('finished_at'), '%m-%d %H:%M:%S')}"
+        )
+    else:
+        print("任务执行  空闲（还没执行过）")
+    if not run.get("available", True):
+        print("⚠ 任务脚本不可用: " + (run.get("unavailable_reason") or "").splitlines()[0])
+    return EXIT_OK
+
+
+def cmd_tasks_logs(args):
+    action = getattr(args, "action", None) or "list"
+    panel = build_panel(args)
+    if action == "collect":
+        data = panel.post("/api/task-logs/collect", timeout=60)
+        if args.json:
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+            return EXIT_OK
+        print(f"✓ 已采集: 解析 {data.get('parsed', 0)} 条 · 新增 {data.get('added', 0)} 条")
+        return EXIT_OK
+    if action == "clear":
+        if not args.yes:
+            raise UserError("clear 会清空全部任务记录；确认请加 --yes")
+        data = panel.post("/api/task-logs/clear")
+        return emit_action(data, args)
+    return logs_tasks(args)
+
+
+def cmd_tasks_checkin_logs(args):
+    action = getattr(args, "action", None) or "list"
+    panel = build_panel(args)
+    if action == "clear":
+        if not args.yes:
+            raise UserError("clear 会清空全部签到记录；确认请加 --yes")
+        data = panel.post("/api/checkin-logs/clear")
+        return emit_action(data, args)
+    params = {"limit": args.lines}
+    if args.uid:
+        try:
+            params["uid"] = find_account(panel, args.uid).get("uid")
+        except UserError:
+            params["uid"] = args.uid
+    if args.days:
+        params["days"] = args.days
+    data = panel.get("/api/checkin-logs", params=params)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    items = data.get("items") or []
+    if not items:
+        print("暂无签到记录")
+        return EXIT_OK
+    rows = []
+    for it in items:
+        mark = "✓" if it.get("success") else "✗"
+        src = str(it.get("source") or "-") + ("·自动" if it.get("auto") else "")
+        rows.append(
+            [
+                fmt_ts(it.get("ts"), "%m-%d %H:%M"),
+                str(it.get("nickname") or str(it.get("uid") or "")[:8])[:14],
+                src[:10],
+                mark,
+                str(it.get("message") or "")[:40],
+            ]
+        )
+    print_table(["时间", "账号", "来源", "结果", "消息"], rows)
+    print(
+        f"共 {data.get('total', len(items))} 条（本端 {data.get('local_total', '?')} · 自动 {data.get('auto_total', '?')}）"
+        f" · 显示最近 {len(items)} 条"
+    )
+    return EXIT_OK
+
+
+def cmd_tasks_run(args):
+    if args.mode == "full" and not args.confirm:
+        raise UserError(
+            "full（点亮+领奖）会向腾讯发送活跃上报（造画布、连发对话等），有风控风险；"
+            "先用 `wb tasks run preview` 看清将要做的事，确认请加 --confirm"
+        )
+    panel = build_panel(args)
+    body = {"mode": args.mode, "target": args.target or "ALL"}
+    if args.confirm:
+        body["confirm"] = True
+    data = panel.post("/api/task-run", body=body, timeout=30)
+    if args.json and not args.wait:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    if not args.json:
+        print(f"✓ {data.get('message') or '已启动'}")
+    if not args.wait:
+        if not args.json:
+            print("用 `wb tasks status` 看进度，`wb tasks stop` 可停止；加 --wait 可直接等到结束")
+        return EXIT_OK
+    deadline = time.time() + args.timeout
+    time.sleep(1)
+    while time.time() < deadline:
+        run = panel.get("/api/task-run")
+        if not run.get("running"):
+            if args.json:
+                print(json.dumps(run, ensure_ascii=False, indent=2))
+            else:
+                _print_task_run_summary(run)
+            return EXIT_OK if run.get("exit_code") in (0, None) else EXIT_ERR
+        time.sleep(2)
+    if args.json:
+        print(json.dumps({"status": "timeout"}, ensure_ascii=False))
+    else:
+        print("✗ 等待超时，任务可能仍在运行；用 `wb tasks status` 查看", file=sys.stderr)
+    return EXIT_ERR
+
+
+def cmd_tasks_status(args):
+    panel = build_panel(args)
+    run = panel.get("/api/task-run")
+    if args.json:
+        print(json.dumps(run, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    if not run.get("available", True):
+        print("✗ 任务脚本不可用")
+        print(run.get("unavailable_reason") or "")
+        return EXIT_ERR
+    _print_task_run_summary(run)
+    return EXIT_OK
+
+
+def cmd_tasks_stop(args):
+    panel = build_panel(args)
+    data = panel.post("/api/task-run/stop", timeout=30)
+    return emit_action(data, args)
+
+
+def cmd_tasks_plan(args):
+    panel = build_panel(args)
+    plan = panel.get("/api/accounts/daily-plan")
+    if args.json:
+        print(json.dumps(plan, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    rows = []
+    for t in ("checkin", "compensation", "claim", "full"):
+        v = plan.get(t) or {}
+        rows.append([t, _TASK_NAMES.get(t, t), "开" if v.get("enabled") else "关", f"{v.get('hour', '?')} 时", v.get("last_run") or "-"])
+    print_table(["任务", "说明", "状态", "整点", "上次执行"], rows)
+    print("改计划: wb tasks plan set <task> on|off [--hour H] · 立即执行: wb tasks plan run <task>")
+    return EXIT_OK
+
+
+def cmd_tasks_plan_set(args):
+    panel = build_panel(args)
+    plan = panel.get("/api/accounts/daily-plan") or {}
+    body = {}
+    for t in ("checkin", "compensation", "claim", "full"):
+        v = plan.get(t) or {}
+        body[t] = {"enabled": bool(v.get("enabled")), "hour": int(v.get("hour", 0))}
+    body[args.task]["enabled"] = args.state == "on"
+    if args.hour is not None:
+        if not 0 <= args.hour <= 23:
+            raise UserError("--hour 必须是 0-23 的整点")
+        body[args.task]["hour"] = args.hour
+    data = panel.put("/api/accounts/daily-plan", body=body)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    v = (data or {}).get(args.task) or body[args.task]
+    print(f"✓ {args.task}（{_TASK_NAMES.get(args.task)}）: {'开' if v.get('enabled') else '关'} @{v.get('hour')}时")
+    return EXIT_OK
+
+
+def cmd_tasks_plan_run(args):
+    panel = build_panel(args)
+    data = panel.post("/api/accounts/daily-plan/run", body={"task": args.task}, timeout=180)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    ok = data.get("ok")
+    print(f"{'✓' if ok else '✗'} {args.task}（{_TASK_NAMES.get(args.task)}）: {data.get('message') or ('完成' if ok else '失败')}")
+    return EXIT_OK if ok else EXIT_ERR
+
+
+def cmd_tasks_claim_schedule(args):
+    panel = build_panel(args)
+    cur = panel.get("/api/task-claim-schedule")
+    if args.state is None and args.hours is None:
+        if args.json:
+            print(json.dumps(cur, ensure_ascii=False, indent=2))
+            return EXIT_OK
+        print(
+            f"定时领奖: {'开' if cur.get('enabled') else '关'} · 整点 "
+            + (",".join(str(h) for h in cur.get("hours") or []) or "-")
+            + " 时"
+        )
+        print("用法: wb tasks claim-schedule on|off [--hours 10,22]")
+        return EXIT_OK
+    enabled = cur.get("enabled", False) if args.state is None else (args.state == "on")
+    hours = cur.get("hours") or [10]
+    if args.hours:
+        try:
+            hours = sorted({int(x.strip()) for x in args.hours.split(",") if x.strip() != ""})
+        except ValueError:
+            raise UserError("--hours 应为逗号分隔的整点，如 10,22")
+        if not hours or any(h < 0 or h > 23 for h in hours):
+            raise UserError("--hours 必须是 0-23 的整点")
+    data = panel.put("/api/task-claim-schedule", body={"enabled": enabled, "hours": hours})
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    print(
+        f"✓ 定时领奖: {'开' if data.get('enabled') else '关'} · 整点 "
+        + (",".join(str(h) for h in data.get("hours") or []) or "-")
+        + " 时"
+    )
+    return EXIT_OK
+
+
+def cmd_tasks_refresh_plan(args):
+    panel = build_panel(args)
+    cur = panel.get("/api/accounts/refresh-plan")
+    if args.state is None and args.interval_days is None and args.hour is None:
+        if args.json:
+            print(json.dumps(cur, ensure_ascii=False, indent=2))
+            return EXIT_OK
+        print(
+            f"令牌刷新计划: {'开' if cur.get('enabled') else '关'} · 每 {cur.get('interval_days')} 天 @{cur.get('hour')}时"
+            f" · 上次 {fmt_ts(cur.get('last_run'), '%m-%d %H:%M')} · 下次 {fmt_ts(cur.get('next_run'), '%m-%d %H:%M')}"
+        )
+        print("用法: wb tasks refresh-plan on|off [--interval-days N] [--hour H] · 立即执行: wb tasks refresh-now")
+        return EXIT_OK
+    body = {
+        "enabled": cur.get("enabled", False) if args.state is None else (args.state == "on"),
+        "interval_days": args.interval_days if args.interval_days is not None else cur.get("interval_days"),
+        "hour": args.hour if args.hour is not None else cur.get("hour"),
+    }
+    data = panel.put("/api/accounts/refresh-plan", body=body)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    print(
+        f"✓ 令牌刷新计划: {'开' if data.get('enabled') else '关'} · 每 {data.get('interval_days')} 天 @{data.get('hour')}时"
+        f" · 下次 {fmt_ts(data.get('next_run'), '%m-%d %H:%M')}"
+    )
+    return EXIT_OK
+
+
+def cmd_tasks_refresh_now(args):
+    panel = build_panel(args)
+    data = panel.post("/api/accounts/refresh-plan/run", timeout=600)
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+    return EXIT_OK
+
+
+def cmd_tasks_scheduler(args):
+    panel = build_panel(args)
+    keep = getattr(args, "which", None)
+    if keep:
+        data = panel.put("/api/accounts/task-scheduler", body={"keep": keep}, timeout=60)
+        if args.json:
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+            return EXIT_OK
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    data = panel.get("/api/accounts/task-scheduler")
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    up = data.get("upstream") or {}
+    pn = data.get("panel") or {}
+    print(
+        f"上游调度  可用 {'是' if up.get('available') else '否'} · 签到 {'开' if up.get('checkin') else '关'}"
+        f" · 活跃上报 {'开' if up.get('activity') else '关'}"
+    )
+    print("面板计划  " + " · ".join(f"{_TASK_NAMES.get(t, t)} {'开' if pn.get(t) else '关'}" for t in ("checkin", "compensation", "claim", "full")))
+    conflicts = data.get("conflicts") or []
+    print("重叠冲突  " + ("无" if not conflicts else "、".join(_TASK_NAMES.get(str(c), str(c)) for c in conflicts)))
+    print("只保留一套: wb tasks scheduler keep upstream|panel")
+    return EXIT_OK
+
+
+def cmd_tasks_skip(args):
+    off = bool(args.off)
+    if not off and not args.yes:
+        raise UserError("skip 会让该账号不再参与上游定时任务（签到 / 保活 / 旅行等）；确认请加 --yes（恢复用 --off）")
+    panel = build_panel(args)
+    a = find_account(panel, args.ident)
+    data = panel.post("/api/accounts/skip-tasks", body={"file": a.get("file"), "enabled": not off}, timeout=60)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    who = a.get("nickname") or str(a.get("uid") or "")[:8]
+    state = "恢复参与定时任务" if off else "不参与定时任务"
+    print(f"✓ {who}: {state}" + ("（无变化）" if data.get("changed") is False else ""))
+    return EXIT_OK
+
+
+def cmd_tasks_claim_compensation(args):
+    panel = build_panel(args)
+    data = panel.post("/api/accounts/claim-compensation", timeout=300)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    print(
+        f"活动补偿: 领取 {data.get('claimed', 0)} 个账号 · 共 +{data.get('credit', 0)} 积分"
+        f" · 已领过 {data.get('already', 0)} · 无可领 {data.get('nothing', 0)}"
+        f" · 跳过 {data.get('skipped', 0)} · 失败 {data.get('failed', 0)}"
+    )
+    for r in data.get("results") or []:
+        if r.get("status") in ("claimed", "failed"):
+            mark = "✓" if r.get("status") == "claimed" else "✗"
+            extra = f" (+{r.get('credit')} 积分)" if r.get("credit") else ""
+            print(f"  {mark} {r.get('nickname', '?')}: {r.get('message', '')}{extra}")
+    return EXIT_OK if data.get("ok", True) else EXIT_ERR
+
+
+# ───────────────────────────── 其它只读 ─────────────────────────────
+
+
+def cmd_models(args):
+    panel = build_panel(args)
+    data = panel.get("/api/models")
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    models = data.get("models") or []
+    rows = []
+    for m in models:
+        rows.append(
+            [
+                str(m.get("id") or ""),
+                str(m.get("name") or ""),
+                str(m.get("credits") or ""),
+                str(m.get("context_length") or ""),
+                (m.get("description") or "")[:36],
+            ]
+        )
+    print_table(["模型 ID", "名称", "倍率", "上下文", "说明"], rows)
+    print(f"来源: {data.get('source', '?')} · 共 {data.get('count', len(models))} 个")
+    return EXIT_OK
+
+
+def cmd_stats(args):
+    panel = build_panel(args)
+    st = panel.get("/api/stats/summary")
+    if args.json:
+        print(json.dumps(st, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    print(
+        f"今日  请求 {st.get('today_requests', 0)} · {fmt_tokens(st.get('today_tokens'))} tokens"
+        f" · {fmt_cost(st.get('today_cost'))} · {fmt_num(st.get('today_credit'))} 积分"
+    )
+    print(
+        f"本周  请求 {st.get('week_requests', 0)} · {fmt_tokens(st.get('week_tokens'))} tokens"
+        f" · {fmt_cost(st.get('week_cost'))} · {fmt_num(st.get('week_credit'))} 积分"
+    )
+    print(
+        f"累计  请求 {st.get('total_requests', 0)} · {fmt_tokens(st.get('total_tokens'))} tokens"
+        f" · {fmt_cost(st.get('total_cost'))} · {fmt_num(st.get('total_credit'))} 积分"
+    )
+    print(f"主力  {st.get('top_model') or '-'} · 活跃密钥 {st.get('active_keys', 0)}")
+    f = st.get("failures") or {}
+    print(
+        f"失败  今日 4xx {f.get('today_4xx', 0)} / 5xx {f.get('today_5xx', 0)}"
+        f" · 本周 4xx {f.get('week_4xx', 0)} / 5xx {f.get('week_5xx', 0)}"
+    )
+    print(f"未定价 {st.get('today_unpriced', 0)} 条（今日）")
+    uh = st.get("usage_health") or {}
+    print(f"用量健康  {'ok' if uh.get('ok', True) else '异常: ' + str(uh.get('detail') or '')}")
+    return EXIT_OK
+
+
+def cmd_upstream_status(args):
+    panel = build_panel(args)
+    data = panel.get("/api/upstream/status")
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    conn = "已连接" if data.get("connected") else "未连接"
+    print(
+        f"上游  {conn} · 账号 {data.get('total', 0)} · 健康 {data.get('healthy', 0)}"
+        f" · 冷却 {data.get('cooling', 0)} · 禁用 {data.get('disabled', 0)} · 在途 {data.get('in_flight_full', 0)}"
+    )
+    for a in data.get("accounts") or []:
+        if a.get("cooling"):
+            until = a.get("until")
+            st = f"冷却至 {fmt_ts(until, '%m-%d %H:%M')}" if until and not str(until).startswith("0001") else "冷却"
+        elif a.get("disabled"):
+            st = "禁用"
+        else:
+            st = "正常"
+        extra = f" · 连续失败 {a.get('consecutive_fails')}" if a.get("consecutive_fails") else ""
+        print(f"  {a.get('nickname') or str(a.get('uid') or '')[:8]}  {st} · 积分 {a.get('credits', 0)}{extra}")
+    return EXIT_OK
+
+
+# ───────────────────────────── 日志 ─────────────────────────────
+
+LOG_FILES = {
+    "manager": ("logs", "manager.log"),
+    "upstream": ("data", "workbuddy2api", "data", "server.err.log"),
+    "chat": ("data", "workbuddy2api", "data", "server.out.log"),
+}
+
+
+def tail_lines(path: str, n: int):
+    with open(path, "rb") as fh:
+        fh.seek(0, 2)
+        size = fh.tell()
+        block = 16384
+        data = b""
+        pos = size
+        while pos > 0 and data.count(b"\n") <= n:
+            step = min(block, pos)
+            pos -= step
+            fh.seek(pos)
+            data = fh.read(step) + data
+    return data.decode("utf-8", "replace").splitlines()[-n:]
+
+
+def cmd_logs(args):
+    src = args.source or "manager"
+    if src == "requests":
+        return logs_requests(args)
+    if src == "tasks":
+        return logs_tasks(args)
+    path = os.path.join(native_dir(), *LOG_FILES[src])
+    if not os.path.isfile(path):
+        raise UserError(f"日志文件不存在: {path}")
+    for line in tail_lines(path, args.lines):
+        print(line)
+    if args.follow:
+        with open(path, "rb") as fh:
+            fh.seek(0, 2)
+            try:
+                while True:
+                    chunk = fh.read()
+                    if chunk:
+                        sys.stdout.write(chunk.decode("utf-8", "replace"))
+                        sys.stdout.flush()
+                    else:
+                        time.sleep(0.5)
+            except KeyboardInterrupt:
+                return EXIT_OK
+    return EXIT_OK
+
+
+def logs_requests(args):
+    panel = build_panel(args)
+    data = panel.get("/api/logs", params={"page": 1, "size": args.lines})
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    items = data.get("items") or []
+    rows = []
+    for it in items:
+        tok = (it.get("prompt_tokens") or 0) + (it.get("completion_tokens") or 0)
+        rows.append(
+            [
+                fmt_ts(it.get("ts"), "%m-%d %H:%M:%S"),
+                str(it.get("key_name") or it.get("key_id") or "-")[:10],
+                str(it.get("mapped_model") or it.get("model") or "-")[:22],
+                str(it.get("status", "-")),
+                fmt_tokens(tok),
+                f"{(it.get('latency_ms') or 0) / 1000:.1f}s",
+                fmt_cost(it.get("cost")),
+                str(it.get("account") or "-")[:18],
+                (it.get("error") or "")[:28],
+            ]
+        )
+    print_table(["时间", "密钥", "模型", "状态", "tokens", "耗时", "费用", "账号", "错误"], rows)
+    print(f"最近 {len(items)} 条 · 总记录 {data.get('total', '?')}")
+    return EXIT_OK
+
+
+def logs_tasks(args):
+    panel = build_panel(args)
+    data = panel.get("/api/task-logs", params={"limit": args.lines})
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    kinds = data.get("kinds") or {}
+    logs = data.get("logs") or []
+    if not logs:
+        print("暂无任务记录")
+        return EXIT_OK
+    rows = []
+    for it in logs:
+        rows.append(
+            [
+                fmt_ts(it.get("ts"), "%m-%d %H:%M"),
+                str(kinds.get(it.get("kind"), it.get("kind") or "")),
+                str(it.get("level") or ""),
+                str(it.get("credits", 0)),
+                (it.get("message") or "")[:44],
+            ]
+        )
+    print_table(["时间", "类型", "级别", "积分", "消息"], rows)
+    print(f"最近 {len(rows)} 条 · 总记录 {data.get('total', '?')}")
+    return EXIT_OK
+
+
+# ───────────────────────────── 写操作 / 透传 / 服务 ─────────────────────────────
+
+
+def cmd_restart(args):
+    if not args.yes:
+        raise UserError("重启上游会中断进行中的请求；确认请加 --yes")
+    panel = build_panel(args)
+    data = panel.post("/api/restart", timeout=120)
+    return emit_action(data, args)
+
+
+def cmd_api(args):
+    method = args.method.upper()
+    path = args.path
+    if not path.startswith("/"):
+        raise UserError("PATH 必须以 / 开头，例如 /api/accounts 或 /v1/models")
+    body = None
+    if args.body:
+        raw = args.body
+        if raw.startswith("@"):
+            with open(raw[1:], encoding="utf-8") as fh:
+                raw = fh.read()
+        try:
+            body = json.loads(raw)
+        except Exception as exc:
+            raise UserError(f"--body 不是合法 JSON: {exc}")
+    panel = build_panel(args)
+    data = panel.request(method, path, body=body, timeout=args.timeout or 60)
+    print(json.dumps(data, ensure_ascii=False, indent=2) if data is not None else "null")
+    return EXIT_OK
+
+
+def cmd_service(args):
+    script = os.path.join(native_dir(), "workbuddy")
+    if not os.path.isfile(script):
+        raise UserError(f"找不到 {script}（可在 ~/.config/workbuddy/config.json 设置 workbuddy_dir）")
+    rc = subprocess.call(["/bin/bash", script, args.action])
+    return EXIT_OK if rc == 0 else EXIT_ERR
+
+
+def cmd_login(args):
+    cfg = load_config()
+    if getattr(args, "url_opt", None):
+        cfg["url"] = args.url_opt
+    if getattr(args, "username", None):
+        cfg["username"] = args.username
+    pw = getattr(args, "password", None)
+    if not pw and sys.stdin.isatty():
+        pw = getpass.getpass("管理员密码: ")
+    if pw:
+        cfg["password"] = pw
+    if not (cfg.get("url") or cfg.get("password")):
+        raise UserError("用法: wb login --password <管理员密码> [--url URL]")
+    save_config(cfg)
+    try:
+        os.remove(cookie_path())
+    except FileNotFoundError:
+        pass
+    panel = build_panel(args)
+    panel.cookie = ""
+    me = panel.get("/api/me")
+    print(f"✓ 登录成功: {me.get('username')} ({me.get('role')}) @ {panel.base}")
+    return EXIT_OK
+
+
+def cmd_logout(args):
+    try:
+        os.remove(cookie_path())
+    except FileNotFoundError:
+        pass
+    print("已清除本地登录 cookie")
+    return EXIT_OK
+
+
+# ───────────────────────────── 参数解析 ─────────────────────────────
+
+
+def add_common(sp):
+    sp.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="输出 JSON")
+
+
+EPILOG = """\
+示例:
+  wb status                      一屏总览
+  wb doctor                      健康自检（有 FAIL 时 exit 1）
+  wb accounts                    账号列表
+  wb accounts show 2ec9ff86      账号详情（ID = uid 前 8 位）
+  wb accounts refresh-credits    刷新积分
+  wb accounts login              扫码添加账号 / wb accounts login --uid <id> 重登
+  wb keys create my-agent --quota-credit 500
+  wb model-map set sonnet=deepseek-v4.1-flash
+  wb logs requests -n 20         最近请求日志
+  wb settings list               可读写的设置项
+  wb api GET /api/stats/by-model 透传任意接口
+  wb service start               启动本地 workbuddy（面板 + 上游）
+
+退出码: 0 成功 · 1 失败 · 2 用法 · 3 面板连不上
+配置: ~/.config/workbuddy/config.json（url / username / password / workbuddy_dir）
+"""
+
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="wb",
+        description="workbuddy-manager 命令行：给人和 agent 用的排查 / 配置工具",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=EPILOG,
+    )
+    p.add_argument("--json", action="store_true", help="输出 JSON（便于脚本 / agent 解析）")
+    p.add_argument("--url", help=f"面板地址（默认 WB_MANAGER_URL / 配置文件 / {DEFAULT_URL}）")
+    p.add_argument("--version", action="version", version=f"wb {VERSION}")
+    sub = p.add_subparsers(dest="cmd", metavar="<command>")
+
+    s = sub.add_parser("status", help="总览：面板 / 上游 / 账号 / 用量 / 密钥")
+    add_common(s)
+    s.set_defaults(func=cmd_status)
+
+    s = sub.add_parser("doctor", help="健康自检（有 FAIL 时 exit 1）")
+    add_common(s)
+    s.set_defaults(func=cmd_doctor)
+
+    # accounts
+    acc = sub.add_parser("accounts", help="账号：列表 / 详情 / 积分 / 签到 / 冷却 / 停用")
+    add_common(acc)
+    acc.set_defaults(func=cmd_accounts_list)
+    asub = acc.add_subparsers(dest="sub", metavar="<subcommand>")
+
+    s = asub.add_parser("list", help="账号列表（默认）")
+    add_common(s)
+    s.set_defaults(func=cmd_accounts_list)
+
+    s = asub.add_parser("show", help="账号详情")
+    s.add_argument("ident", help="ID（uid 前 8 位）/ 昵称 / 文件名")
+    add_common(s)
+    s.set_defaults(func=cmd_accounts_show)
+
+    s = asub.add_parser("refresh-credits", help="刷新积分")
+    s.add_argument("--cached", action="store_true", help="只用缓存（force=false）")
+    add_common(s)
+    s.set_defaults(func=cmd_accounts_refresh_credits)
+
+    s = asub.add_parser("checkin", help="签到单个账号")
+    s.add_argument("ident")
+    add_common(s)
+    s.set_defaults(func=cmd_accounts_checkin)
+
+    s = asub.add_parser("checkin-all", help="全部签到")
+    add_common(s)
+    s.set_defaults(func=cmd_accounts_checkin_all)
+
+    s = asub.add_parser("clear-cooling", help="清除冷却 / 熔断 / 限流（会短暂重启上游）")
+    s.add_argument("ident")
+    add_common(s)
+    s.set_defaults(func=cmd_accounts_clear_cooling)
+
+    s = asub.add_parser("force-cooling", help="强制冷却一段时间（需 --yes）")
+    s.add_argument("ident")
+    s.add_argument("--seconds", type=int, default=3600, help="冷却秒数（默认 3600）")
+    s.add_argument("--until", help="ISO 时间（优先于 --seconds）")
+    s.add_argument("--reason", default="wb cli 手动冷却")
+    s.add_argument("--yes", action="store_true")
+    add_common(s)
+    s.set_defaults(func=cmd_accounts_force_cooling)
+
+    s = asub.add_parser("disable", help="临时停用账号（需 --yes）")
+    s.add_argument("ident")
+    s.add_argument("--reason")
+    s.add_argument("--yes", action="store_true")
+    add_common(s)
+    s.set_defaults(func=cmd_accounts_disable)
+
+    s = asub.add_parser("enable", help="重新启用账号")
+    s.add_argument("ident")
+    add_common(s)
+    s.set_defaults(func=cmd_accounts_enable)
+
+    s = asub.add_parser("login", help="扫码登录：添加账号，或 --uid 重登已有账号")
+    s.add_argument("--realm", choices=["cn", "global"], help="cn=国内版（默认） global=国际版")
+    s.add_argument("--uid", help="要重登的账号（ID / 昵称 / 文件名）")
+    s.add_argument("--region", help="国际版地区代码（如 HK）")
+    s.add_argument("--timeout", type=int, default=300, help="等待扫码的秒数（默认 300）")
+    s.add_argument("--no-qr", action="store_true", help="终端不画二维码，只打印 authUrl")
+    s.add_argument("--no-wait", action="store_true", help="只发起登录并打印二维码 / state，不等待")
+    add_common(s)
+    s.set_defaults(func=cmd_accounts_login)
+
+    s = asub.add_parser("note", help="设置备注（不带文字 = 清除备注）")
+    s.add_argument("ident")
+    s.add_argument("text", nargs="*")
+    add_common(s)
+    s.set_defaults(func=cmd_accounts_note)
+
+    s = asub.add_parser("credits", help="查询单个账号积分（含到期明细）")
+    s.add_argument("ident")
+    add_common(s)
+    s.set_defaults(func=cmd_accounts_credits)
+
+    s = asub.add_parser("test", help="探测账号可用性")
+    s.add_argument("ident")
+    add_common(s)
+    s.set_defaults(func=cmd_accounts_test)
+
+    s = asub.add_parser("refresh", help="续期 accessToken 并重载上游（需 --yes）")
+    s.add_argument("ident")
+    s.add_argument("--yes", action="store_true")
+    add_common(s)
+    s.set_defaults(func=cmd_accounts_refresh)
+
+    s = asub.add_parser("delete", help="删除账号（需 --yes）")
+    s.add_argument("ident")
+    s.add_argument("--yes", action="store_true")
+    add_common(s)
+    s.set_defaults(func=cmd_accounts_delete)
+
+    s = asub.add_parser("export", help="导出全部账号凭证（zip）")
+    s.add_argument("-o", "--out", help="输出文件（默认 ./workbuddy-accounts-<时间>.zip；- 表示 stdout）")
+    add_common(s)
+    s.set_defaults(func=cmd_accounts_export)
+
+    # keys
+    ks = sub.add_parser("keys", help="API Key：列表 / 创建 / 删除")
+    add_common(ks)
+    ks.set_defaults(func=cmd_keys_list)
+    ksub = ks.add_subparsers(dest="sub", metavar="<subcommand>")
+
+    s = ksub.add_parser("list", help="密钥列表（默认）")
+    add_common(s)
+    s.set_defaults(func=cmd_keys_list)
+
+    s = ksub.add_parser("create", help="创建密钥（返回明文 token）")
+    s.add_argument("name")
+    s.add_argument("--quota-credit", type=float, help="积分额度（0=不限）")
+    s.add_argument("--quota-tokens", type=int, help="token 总额度（0=不限）")
+    s.add_argument("--daily-quota", type=int, help="每日 token 限额（0=不限）")
+    s.add_argument("--expires-days", type=int, help="N 天后过期")
+    s.add_argument("--models", help="允许的模型，逗号分隔")
+    s.add_argument("--realm", choices=["cn", "global"], help="限定版本")
+    s.add_argument("--max-ips", type=int)
+    add_common(s)
+    s.set_defaults(func=cmd_keys_create)
+
+    s = ksub.add_parser("delete", help="删除密钥（需 --yes）")
+    s.add_argument("key_id", type=int)
+    s.add_argument("--yes", action="store_true")
+    add_common(s)
+    s.set_defaults(func=cmd_keys_delete)
+
+    s = ksub.add_parser("enable", help="启用密钥")
+    s.add_argument("key_id", type=int)
+    add_common(s)
+    s.set_defaults(func=cmd_keys_enable)
+
+    s = ksub.add_parser("disable", help="停用密钥")
+    s.add_argument("key_id", type=int)
+    add_common(s)
+    s.set_defaults(func=cmd_keys_disable)
+
+    s = ksub.add_parser("usage", help="单个密钥的额度与用量")
+    s.add_argument("key_id", type=int)
+    add_common(s)
+    s.set_defaults(func=cmd_keys_usage)
+
+    s = ksub.add_parser("reveal", help="显示密钥明文（需 --yes）")
+    s.add_argument("key_id", type=int)
+    s.add_argument("--yes", action="store_true")
+    add_common(s)
+    s.set_defaults(func=cmd_keys_reveal)
+
+    # model-map
+    mm = sub.add_parser("model-map", help="模型映射：get / set 别名=模型 / unset 别名")
+    add_common(mm)
+    mm.set_defaults(func=cmd_model_map_get)
+    msub = mm.add_subparsers(dest="sub", metavar="<subcommand>")
+
+    s = msub.add_parser("get", help="查看映射（默认）")
+    add_common(s)
+    s.set_defaults(func=cmd_model_map_get)
+
+    s = msub.add_parser("set", help="设置映射：别名=目标模型 [更多...]")
+    s.add_argument("pairs", nargs="+")
+    add_common(s)
+    s.set_defaults(func=cmd_model_map_set)
+
+    s = msub.add_parser("unset", help="删除映射")
+    s.add_argument("keys", nargs="+")
+    add_common(s)
+    s.set_defaults(func=cmd_model_map_unset)
+
+    # settings
+    st = sub.add_parser("settings", help="设置项：list / get <名称> / set <名称> <JSON|@文件>")
+    add_common(st)
+    st.set_defaults(func=cmd_settings_list)
+    ssub = st.add_subparsers(dest="sub", metavar="<subcommand>")
+
+    s = ssub.add_parser("list", help="设置项列表（默认）")
+    add_common(s)
+    s.set_defaults(func=cmd_settings_list)
+
+    s = ssub.add_parser("get", help="读取设置项")
+    s.add_argument("name")
+    add_common(s)
+    s.set_defaults(func=cmd_settings_get)
+
+    s = ssub.add_parser("set", help="写入设置项（JSON 或 @文件）")
+    s.add_argument("name")
+    s.add_argument("value")
+    add_common(s)
+    s.set_defaults(func=cmd_settings_set)
+
+    # tasks（签到 / 做任务）
+    tk = sub.add_parser("tasks", help="签到 / 任务：总览、记录、一键执行、计划与调度")
+    add_common(tk)
+    tk.set_defaults(func=cmd_tasks_overview)
+    tsub = tk.add_subparsers(dest="sub", metavar="<subcommand>")
+
+    s = tsub.add_parser("overview", help="总览（默认）")
+    add_common(s)
+    s.set_defaults(func=cmd_tasks_overview)
+
+    s = tsub.add_parser("logs", help="任务记录；logs collect 立即采集；logs clear --yes 清空")
+    s.add_argument("action", nargs="?", default="list", choices=["list", "collect", "clear"])
+    s.add_argument("-n", "--lines", type=int, default=50)
+    s.add_argument("--yes", action="store_true")
+    add_common(s)
+    s.set_defaults(func=cmd_tasks_logs)
+
+    s = tsub.add_parser("checkin-logs", help="签到记录；checkin-logs clear --yes 清空")
+    s.add_argument("action", nargs="?", default="list", choices=["list", "clear"])
+    s.add_argument("-n", "--lines", type=int, default=50)
+    s.add_argument("--uid", help="只看某个账号（ID / 昵称 / 文件名）")
+    s.add_argument("--days", type=int, help="最近 N 天")
+    s.add_argument("--yes", action="store_true")
+    add_common(s)
+    s.set_defaults(func=cmd_tasks_checkin_logs)
+
+    s = tsub.add_parser("run", help="一键执行：preview 预览 / claim 领奖 / full 点亮+领奖（需 --confirm）")
+    s.add_argument("mode", choices=["preview", "claim", "full"])
+    s.add_argument("--target", default="ALL", help="账号 uid 前缀或 ALL（默认 ALL）")
+    s.add_argument("--confirm", action="store_true", help="full 模式必须显式确认（有风控风险）")
+    s.add_argument("--wait", action="store_true", help="等待执行结束并输出任务摘要")
+    s.add_argument("--timeout", type=int, default=300, help="--wait 最长等待秒数（默认 300）")
+    add_common(s)
+    s.set_defaults(func=cmd_tasks_run)
+
+    s = tsub.add_parser("status", help="当前/上次任务执行状态与任务摘要")
+    add_common(s)
+    s.set_defaults(func=cmd_tasks_status)
+
+    s = tsub.add_parser("stop", help="停止正在执行的任务")
+    add_common(s)
+    s.set_defaults(func=cmd_tasks_stop)
+
+    tp = tsub.add_parser("plan", help="每日任务计划：查看 / set 开关时刻 / run 立即执行")
+    add_common(tp)
+    tp.set_defaults(func=cmd_tasks_plan)
+    tpsub = tp.add_subparsers(dest="action", metavar="<action>")
+
+    s = tpsub.add_parser("show", help="查看每日计划（默认）")
+    add_common(s)
+    s.set_defaults(func=cmd_tasks_plan)
+
+    s = tpsub.add_parser("set", help="修改某个每日任务：<task> on|off [--hour H]")
+    s.add_argument("task", choices=["checkin", "compensation", "claim", "full"])
+    s.add_argument("state", choices=["on", "off"])
+    s.add_argument("--hour", type=int)
+    add_common(s)
+    s.set_defaults(func=cmd_tasks_plan_set)
+
+    s = tpsub.add_parser("run", help="立即执行某个每日任务")
+    s.add_argument("task", choices=["checkin", "compensation", "claim", "full"])
+    add_common(s)
+    s.set_defaults(func=cmd_tasks_plan_run)
+
+    s = tsub.add_parser("claim-schedule", help="定时领奖配置：[on|off] [--hours 10,22]")
+    s.add_argument("state", nargs="?", choices=["on", "off"], default=None)
+    s.add_argument("--hours", help="逗号分隔的整点，如 10,22")
+    add_common(s)
+    s.set_defaults(func=cmd_tasks_claim_schedule)
+
+    s = tsub.add_parser("refresh-plan", help="令牌刷新计划：[on|off] [--interval-days N] [--hour H]")
+    s.add_argument("state", nargs="?", choices=["on", "off"], default=None)
+    s.add_argument("--interval-days", type=int)
+    s.add_argument("--hour", type=int)
+    add_common(s)
+    s.set_defaults(func=cmd_tasks_refresh_plan)
+
+    s = tsub.add_parser("refresh-now", help="立即执行一次全量令牌刷新")
+    add_common(s)
+    s.set_defaults(func=cmd_tasks_refresh_now)
+
+    sc = tsub.add_parser("scheduler", help="上游 / 面板两套调度的重叠状态；keep upstream|panel 只保留一套")
+    add_common(sc)
+    sc.set_defaults(func=cmd_tasks_scheduler)
+    scsub = sc.add_subparsers(dest="action", metavar="<action>")
+
+    s = scsub.add_parser("show", help="查看重叠状态（默认）")
+    add_common(s)
+    s.set_defaults(func=cmd_tasks_scheduler)
+
+    s = scsub.add_parser("keep", help="只保留一套调度：upstream 或 panel")
+    s.add_argument("which", choices=["upstream", "panel"])
+    add_common(s)
+    s.set_defaults(func=cmd_tasks_scheduler)
+
+    s = tsub.add_parser("skip", help="账号「不参与定时任务」开关（--off 恢复）")
+    s.add_argument("ident")
+    s.add_argument("--off", action="store_true", help="恢复参与定时任务")
+    s.add_argument("--yes", action="store_true")
+    add_common(s)
+    s.set_defaults(func=cmd_tasks_skip)
+
+    s = tsub.add_parser("claim-compensation", help="所有账号领一次活动补偿")
+    add_common(s)
+    s.set_defaults(func=cmd_tasks_claim_compensation)
+
+    # upstream
+    up = sub.add_parser("upstream", help="上游状态")
+    add_common(up)
+    up.set_defaults(func=cmd_upstream_status)
+    usub = up.add_subparsers(dest="sub", metavar="<subcommand>")
+    s = usub.add_parser("status", help="上游状态（默认）")
+    add_common(s)
+    s.set_defaults(func=cmd_upstream_status)
+
+    s = sub.add_parser("models", help="上游可用模型")
+    add_common(s)
+    s.set_defaults(func=cmd_models)
+
+    s = sub.add_parser("stats", help="用量统计摘要")
+    add_common(s)
+    s.set_defaults(func=cmd_stats)
+
+    # logs
+    lg = sub.add_parser("logs", help="日志：manager | upstream | chat 文件，或 requests | tasks")
+    lg.add_argument(
+        "source",
+        nargs="?",
+        default="manager",
+        choices=["manager", "upstream", "chat", "requests", "tasks"],
+        help="日志来源（默认 manager）",
+    )
+    lg.add_argument("-n", "--lines", type=int, default=50, help="行数（默认 50）")
+    lg.add_argument("-f", "--follow", action="store_true", help="持续跟随（仅文件日志）")
+    add_common(lg)
+    lg.set_defaults(func=cmd_logs)
+
+    s = sub.add_parser("restart", help="重启上游以重载账号池（需 --yes）")
+    s.add_argument("--yes", action="store_true")
+    add_common(s)
+    s.set_defaults(func=cmd_restart)
+
+    s = sub.add_parser("api", help="通用透传：wb api GET /api/accounts")
+    s.add_argument("method", help="GET / POST / PUT / DELETE / PATCH")
+    s.add_argument("path", help="以 / 开头的路径")
+    s.add_argument("--body", help="JSON 字符串或 @文件")
+    s.add_argument("--timeout", type=int, help="超时秒数（默认 60）")
+    add_common(s)
+    s.set_defaults(func=cmd_api)
+
+    sv = sub.add_parser("service", help="本地进程控制：start / stop / restart / status")
+    sv.add_argument("action", choices=["start", "stop", "restart", "status"])
+    add_common(sv)
+    sv.set_defaults(func=cmd_service)
+
+    s = sub.add_parser("login", help="保存管理员凭据并验证")
+    s.add_argument("--password")
+    s.add_argument("--username")
+    s.add_argument("--url", dest="url_opt", default=argparse.SUPPRESS)
+    add_common(s)
+    s.set_defaults(func=cmd_login)
+
+    s = sub.add_parser("logout", help="清除本地登录 cookie")
+    add_common(s)
+    s.set_defaults(func=cmd_logout)
+
+    return p
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    func = getattr(args, "func", None)
+    if func is None:
+        parser.print_help()
+        return EXIT_USAGE
+    if not hasattr(args, "json"):
+        args.json = False
+    try:
+        return func(args) or EXIT_OK
+    except PanelDown as exc:
+        print(f"无法连接面板: {exc}", file=sys.stderr)
+        print("提示: 服务没启动？试试 `wb service start`，或打开菜单栏 WorkBuddy 应用。", file=sys.stderr)
+        return EXIT_DOWN
+    except AuthError as exc:
+        print(f"认证失败: {exc}", file=sys.stderr)
+        return EXIT_ERR
+    except ApiError as exc:
+        print(f"接口错误: {exc}", file=sys.stderr)
+        return EXIT_ERR
+    except UserError as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        return EXIT_ERR
+    except BrokenPipeError:
+        return EXIT_OK
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

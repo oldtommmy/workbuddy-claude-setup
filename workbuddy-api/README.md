@@ -1,0 +1,109 @@
+# workbuddy-api — wb CLI + workbuddy-api skill
+
+把本机 **workbuddy-manager**（`http://127.0.0.1:7864`）的管理 API 封装成命令行 `wb` 和 agent skill（`workbuddy-api`），
+用于**排查问题**和**免 GUI 配置**。只依赖 Python 3 标准库，单文件脚本。
+
+## 目录
+
+```
+workbuddy-api/
+├── cli/wb                              # CLI（Python 3 stdlib，+x）
+├── skills/workbuddy-api/
+│   ├── SKILL.md                        # agent skill：排查 playbook、写操作纪律
+│   └── references/commands.md          # 完整命令参考
+├── install.sh                          # 符号链接安装 ~/.local/bin/wb 和 ~/.claude/skills/workbuddy-api
+└── README.md
+```
+
+## 安装
+
+```bash
+bash install.sh
+wb doctor
+```
+
+安装做的事（均为符号链接，可重复执行）：
+- `~/.local/bin/wb` → `cli/wb`
+- `~/.claude/skills/workbuddy-api` → `skills/workbuddy-api`
+
+卸载：`rm -f ~/.local/bin/wb ~/.claude/skills/workbuddy-api`
+
+## 快速上手
+
+```bash
+wb status                        # 一屏总览
+wb doctor                        # 健康自检（有 FAIL 时 exit 1）
+wb accounts                      # 账号列表
+wb accounts show 2ec9ff86        # 账号详情（ID = uid 前 8 位）
+wb accounts login                # 扫码添加账号（终端二维码）；--uid <id> 重登
+wb accounts refresh-credits      # 刷新积分（--cached 只用缓存）
+wb keys                          # API Key 列表
+wb keys create my-agent --quota-credit 500
+wb keys usage 1                  # 单把密钥的额度与用量
+wb model-map set sonnet=deepseek-v4.1-flash
+wb settings list                 # 可读写的设置项；get/set 见下
+wb logs requests -n 20           # 最近请求日志
+wb tasks                         # 签到 / 做任务总览（每日计划、调度、上次执行）
+wb tasks run preview --wait      # 一键执行（只读预览）；claim 领奖 / full --confirm 点亮+领奖
+wb api GET /api/stats/by-model   # 任意接口透传
+wb service start                 # 面板没起时启动本地服务
+```
+
+完整命令与参数：[skills/workbuddy-api/references/commands.md](skills/workbuddy-api/references/commands.md)
+
+## 功能一览
+
+- **排查**：`status` / `doctor` / `accounts` / `accounts show|credits|test` / `upstream` / `models` / `stats` / `logs`（manager|upstream|chat|requests|tasks）
+- **免 GUI 配置**：
+  - 账号：`accounts login`（扫码添加 / 重登，终端二维码，纯 Python 实现无依赖）、`note`、`checkin`、`checkin-all`、`refresh-credits`、`clear-cooling`、`force-cooling`、`disable`、`enable`、`refresh`、`delete`、`export`
+  - API Key：`keys`、`keys create|delete|enable|disable|usage|reveal`
+  - 模型映射：`model-map get|set|unset`
+  - 签到 / 做任务（`tasks`）：总览 `tasks`、任务记录 `tasks logs [collect|clear]`、签到记录 `tasks checkin-logs [clear]`、一键执行 `tasks run preview|claim|full [--wait]`、`tasks status` / `tasks stop`、每日计划 `tasks plan [show|set|run]`、定时领奖 `tasks claim-schedule`、令牌刷新 `tasks refresh-plan` / `tasks refresh-now`、调度归属 `tasks scheduler [keep upstream|panel]`、不参与定时任务 `tasks skip <id>`、`tasks claim-compensation`
+  - 其它设置：`settings list|get|set`（upstream / pricing / gateway-cors / auto-update / github-mirror / proxy / proxy-pool / tap / watchdog / security / pg-sync）
+  - 兜底：`wb api <METHOD> <PATH> [--body JSON|@文件]`
+- **服务控制**：`service start|stop|restart|status`（调 `workbuddy-native/workbuddy` 脚本）
+- **认证**：`login` / `logout`，cookie 过期自动重登
+
+## 认证与配置
+
+- 面板地址：`--url`（写在子命令前）或 `WB_MANAGER_URL` 或 `~/.config/workbuddy/config.json` 的 `url`，默认 `http://127.0.0.1:7864`
+- 密码来源顺序：
+  1. 环境变量 `WB_ADMIN_PASSWORD`
+  2. `~/.config/workbuddy/config.json` 的 `password`
+  3. `~/.claude/cc-cost-statusline.json` 的 `manager_password`，或 `wb_db` 同目录的 `initial-admin-password.txt`
+  4. `~/workbuddy-claude-setup/workbuddy-native/data/manager/initial-admin-password.txt`
+- cookie 缓存在 `~/.config/workbuddy/cookie`（0600），过期（401/403）自动重登；没有自己的 cookie 时复用 `~/.claude/cc-cost-statusline.cookie`
+- `wb login --password <管理员密码>` 写入 config.json 并验证；`wb logout` 清 cookie
+
+```json
+// ~/.config/workbuddy/config.json（可选）
+{
+  "url": "http://127.0.0.1:7864",
+  "username": "admin",
+  "password": "...",
+  "workbuddy_dir": "~/workbuddy-claude-setup/workbuddy-native"
+}
+```
+
+## 退出码
+
+| 码 | 含义 |
+|---:|---|
+| 0 | 成功 |
+| 1 | 失败（API 报错 / 认证失败 / 参数错误 / 未加 --yes） |
+| 2 | 用法错误 |
+| 3 | 面板连不上（提示 `wb service start`） |
+
+## 安全约定
+
+- 破坏性/有副作用的写操作需要 `--yes`：`restart`、`accounts force-cooling`、`accounts disable`、`accounts refresh`、`accounts delete`、`keys delete`、`keys reveal`
+- `accounts clear-cooling` 无需 `--yes`，但会短暂重启上游；`model-map set/unset`、`settings set` 会改配置
+- `keys create` 的明文 `wbk_...` 只输出一次，不回显到日志
+- 所有写操作走 HTTP API（不直接改 `manager.db` / 账号 JSON），副作用由服务端负责
+
+## 设计备忘
+
+- 面板没有 `/openapi.json`（404），命令按 `workbuddy-native/app/server/routers/*.py` 手写薄封装；其余路由统一走 `wb api`
+- 终端二维码是纯 Python 的 QR 编码器（byte 模式，自动选版本 / 纠错等级 / 掩码），已用 Apple Vision 解码验证
+- `wb accounts login`：`POST /api/auth/start` → 终端画码 → 每 2s `GET /api/auth/poll?state=...` 到终态（success / expired / invalid / account_mismatch / realm_mismatch）
+- 输出有 CJK 宽度对齐；`--json` 可放在命令前或后
