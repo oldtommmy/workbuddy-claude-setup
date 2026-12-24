@@ -17,14 +17,14 @@
 
 | 命令 | 说明 |
 |---|---|
-| `wb accounts` / `wb accounts list` | 账号列表（ID / 昵称 / 状态 / 积分 / 今日签到 / 备注） |
-| `wb accounts show <id>` | 账号详情（到期、上次成功、失败计数、签到、代理…） |
+| `wb accounts` / `wb accounts list` | 账号列表（ID / 昵称 / 状态 / 积分 / 今日签到 / 备注）；积分取面板登记的最新实时快照（`credits-snapshot`），`--json` 的 `credits` 为快照值并附 `credits_upstream` / `credits_snapshot_at` |
+| `wb accounts show <id>` | 账号详情（积分快照 + 上游旧值、到期、上次成功、失败计数、签到、代理…） |
 | `wb accounts login [--realm cn\|global] [--region HK\|MO\|SG\|TH\|PH\|MY\|ID] [--no-open] [--qr] [--no-wait] [--timeout 300]` | 登录添加账号：打印 `authUrl` 并默认自动用浏览器打开（`--no-open` 只给链接不打开，`--json` 也不打开；`--qr` 才额外画终端二维码，`--no-qr` 为兼容保留）；随后每 2s 轮询 /api/auth/poll 到终态（`--realm global` 为国际版，新号必须带 `--region`） |
 | `wb accounts login --uid <id> ...` | 扫码重登已有账号（版本以账号为准） |
 | `wb accounts note <id> [文字...]` | 设置备注（不带文字 = 清除） |
 | `wb accounts credits <id>` | 查询该账号积分 + 到期明细 |
 | `wb accounts test <id>` | 探测账号可用性（真实请求一次） |
-| `wb accounts refresh-credits [--cached]` | 刷新积分；默认 force=true（真查腾讯），`--cached` 只用缓存 |
+| `wb accounts refresh-credits [--cached]` | 刷新积分；默认 force=true（真查腾讯并更新 `credits_snapshot`，`wb accounts` 立即显示新值），`--cached` 只用缓存 |
 | `wb accounts checkin <id>` | 签到单个账号 |
 | `wb accounts checkin-all` | 全部签到 |
 | `wb accounts clear-cooling <id>` | 清除冷却 / 熔断 / 限流（会短暂重启上游） |
@@ -44,6 +44,8 @@
 `PH` 菲律宾 / `MY` 马来西亚 / `ID` 印度尼西亚），服务端会在落盘前完成地区注册并领一次性 trial；
 成功后打印 `region_note`（如「地区已提交（HK）；trial 已领取」），未完成注册时聊天会报 14017。
 国际版无签到体系（签到会自动跳过）；`--uid` 重登时版本以账号为准，`--realm` / `--region` 被忽略。
+
+积分数值：面板 `/api/accounts` 原始 `credits` 来自上游 Go 进程的 `/status`，只在它自己的定时任务里更新，可能滞后数小时（出现过国际版实际 350 却显示 0）。`wb accounts` / `wb accounts show` / `wb status` 积分合计 / `wb switch status` / `wb upstream` 的积分展示统一改用面板登记的实时快照（`GET /api/accounts/credits-snapshot`：最近一次向腾讯现查并登记的值；`wb accounts --json` 的 `credits` 也是快照值，另附 `credits_upstream` 旧值与 `credits_snapshot_at`）。想立刻更新快照：`wb accounts refresh-credits`（全部账号）或 `wb accounts credits <id>`（单个账号，实时查腾讯，60 秒缓存）。状态栏也读同一份快照并在有新请求时自动刷新。
 
 ## API Key
 

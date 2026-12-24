@@ -83,7 +83,7 @@ wb service start                 # 面板没起时启动本地服务
 
 ## 功能一览
 
-- **排查**：`status` / `doctor` / `accounts` / `accounts show|credits|test` / `upstream` / `models` / `stats` / `logs`（manager|upstream|chat|requests|tasks）
+- **排查**：`status` / `doctor` / `accounts`（积分显示面板登记的实时快照 `credits-snapshot`，非上游滞后的 `/status` 值） / `accounts show|credits|test` / `upstream` / `models` / `stats` / `logs`（manager|upstream|chat|requests|tasks）
 - **免 GUI 配置**：
   - 账号：`accounts login`（添加 / 重登，默认打印链接并自动打开浏览器登录页，`--no-open` 只给链接；`--qr` 可额外画终端二维码，纯 Python 无依赖）、`note`、`checkin`、`checkin-all`、`refresh-credits`、`clear-cooling`、`force-cooling`、`disable`、`enable`、`refresh`、`delete`、`export`
   - API Key：`keys`、`keys create|delete|enable|disable|usage|reveal`

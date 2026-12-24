@@ -24,7 +24,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime
 
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 DEFAULT_URL = "http://127.0.0.1:7864"
 EXIT_OK, EXIT_ERR, EXIT_USAGE, EXIT_DOWN = 0, 1, 2, 3
 
@@ -832,7 +832,10 @@ def cmd_status(args):
     cooling = sum(1 for a in accts if a.get("cooling"))
     relogin = sum(1 for a in accts if a.get("needs_relogin"))
     expired = sum(1 for a in accts if a.get("is_expired"))
-    credits = sum(a.get("credits") or 0 for a in accts)
+    snap, _snap_at = credits_snapshot_map(panel)
+    credits = sum((_acct_credits(a, snap)[0] or 0) for a in accts)
+    if isinstance(credits, float) and credits.is_integer():
+        credits = int(credits)
 
     print(f"面板  {'运行中' if health else '异常'} · 用户 {me.get('username')}({me.get('role')}) · {panel.base}")
     print(
@@ -958,46 +961,102 @@ def cmd_doctor(args):
     return finish()
 
 
+def credits_snapshot_map(panel: Panel):
+    """最新的积分快照（面板登记的最近一次实时查询结果；只读，不触发腾讯查询）。
+
+    返回 ({uid: (credits, registered_at)}, snapshot_at)。面板不支持/查询失败时返回 ({}, 0)。
+    """
+    try:
+        data = panel.get("/api/accounts/credits-snapshot", timeout=15) or {}
+    except (ApiError, PanelDown):
+        return {}, 0
+    snap = {}
+    for r in data.get("accounts") or []:
+        uid = str(r.get("uid") or "")
+        cr = r.get("credits")
+        if uid and isinstance(cr, (int, float)):
+            snap[uid] = (cr, r.get("registered_at") or data.get("snapshot_at") or 0)
+    return snap, data.get("snapshot_at") or 0
+
+
+def _acct_credits(a: dict, snap: dict):
+    """账号展示用积分：(值, 是否来自快照, 快照时刻)。
+
+    面板 /api/accounts 的 credits 来自上游 Go 进程的 /status，滞后可达数小时；
+    以 credits-snapshot（最近一次向腾讯实时查询的结果）为准，没有快照才退回旧值。
+    """
+    hit = snap.get(str(a.get("uid") or ""))
+    if hit is not None and hit[0] is not None:
+        return hit[0], True, hit[1]
+    return a.get("credits", 0), False, 0
+
+
 def cmd_accounts_list(args):
     panel = build_panel(args)
     data = panel.get("/api/accounts")
     accts = data.get("accounts") or []
+    snap, snap_at = credits_snapshot_map(panel)
     if args.json:
-        print(json.dumps(data, ensure_ascii=False, indent=2))
+        out = dict(data)
+        items = []
+        for a in accts:
+            b = dict(a)
+            cr, from_snap, at = _acct_credits(a, snap)
+            if from_snap:
+                b["credits_upstream"] = a.get("credits")
+                b["credits"] = cr
+                b["credits_snapshot_at"] = at
+            items.append(b)
+        out["accounts"] = items
+        if snap_at:
+            out["credits_snapshot_at"] = snap_at
+        print(json.dumps(out, ensure_ascii=False, indent=2))
         return EXIT_OK
     if not accts:
         print("没有账号。在面板「账号」页扫码添加。")
         return EXIT_OK
     rows = []
     for i, a in enumerate(accts, 1):
+        cr, _from_snap, _at = _acct_credits(a, snap)
         rows.append(
             [
                 str(i),
                 str(a.get("uid") or "")[:8],
                 a.get("nickname") or "-",
                 acct_status(a),
-                str(a.get("credits", 0)),
+                str(cr),
                 "✓" if a.get("checkin_today") else "-",
                 (a.get("note") or "-")[:16],
             ]
         )
     print_table(["#", "ID", "昵称", "状态", "积分", "签到", "备注"], rows)
-    print(f"共 {data.get('total', len(accts))} 个账号 · <id> 可填 ID（uid 前 8 位）、昵称或文件名")
+    footer = f"共 {data.get('total', len(accts))} 个账号 · <id> 可填 ID（uid 前 8 位）、昵称或文件名"
+    if snap_at:
+        footer += f" · 积分为最近一次实时查询快照（{fmt_ts(snap_at, '%H:%M')}）"
+    print(footer)
+    print("刷新/现查: wb accounts refresh-credits（全部刷新） · wb accounts credits <id>（单个实时查腾讯）")
     return EXIT_OK
 
 
 def cmd_accounts_show(args):
     panel = build_panel(args)
     a = find_account(panel, args.ident)
+    snap, _snap_at = credits_snapshot_map(panel)
+    cr, from_snap, at = _acct_credits(a, snap)
     if args.json:
-        print(json.dumps(a, ensure_ascii=False, indent=2))
+        out = dict(a)
+        if from_snap:
+            out["credits_upstream"] = a.get("credits")
+            out["credits"] = cr
+            out["credits_snapshot_at"] = at
+        print(json.dumps(out, ensure_ascii=False, indent=2))
         return EXIT_OK
     lines = [
         ("昵称", a.get("nickname") or "-"),
         ("uid", a.get("uid") or "-"),
         ("文件", a.get("file") or "-"),
         ("状态", acct_status(a)),
-        ("积分", str(a.get("credits", 0))),
+        ("积分", str(cr) + (f"（快照 {fmt_ts(at, '%m-%d %H:%M')}）" if from_snap and at else "")),
         ("版本", f"{a.get('realm') or '-'} · {a.get('domain') or '-'}"),
         ("权重", str(a.get("weight", 0))),
         ("备注", a.get("note") or "-"),
@@ -1014,6 +1073,8 @@ def cmd_accounts_show(args):
     ]
     if a.get("disabled_reason"):
         lines.append(("停用原因", a.get("disabled_reason")))
+    if from_snap and a.get("credits") != cr:
+        lines.append(("上游旧值", f"{a.get('credits', 0)}（上游 /status 可能滞后，以快照为准）"))
     for k, v in lines:
         print(f"{pad(k, 10)} {v}")
     if a.get("last_err") and not str(a.get("last_err")).startswith("0001-01-01"):
@@ -1849,12 +1910,13 @@ def _switch_accounts(panel: Panel) -> dict:
         data = panel.get("/api/accounts") or {}
     except (ApiError, PanelDown):
         return out
+    snap, _snap_at = credits_snapshot_map(panel)
     for a in data.get("accounts") or []:
         realm = a.get("realm") if a.get("realm") in out else "cn"
         out[realm].append({
             "uid": a.get("uid"),
             "nickname": a.get("nickname") or "",
-            "credits": a.get("credits", 0),
+            "credits": _acct_credits(a, snap)[0],
             "disabled": bool(a.get("disabled")),
             "weight": a.get("weight", 0),
         })
@@ -2669,6 +2731,7 @@ def cmd_upstream_status(args):
         f"上游  {conn} · 账号 {data.get('total', 0)} · 健康 {data.get('healthy', 0)}"
         f" · 冷却 {data.get('cooling', 0)} · 禁用 {data.get('disabled', 0)} · 在途 {data.get('in_flight_full', 0)}"
     )
+    snap, _snap_at = credits_snapshot_map(panel)
     for a in data.get("accounts") or []:
         if a.get("cooling"):
             until = a.get("until")
@@ -2678,7 +2741,8 @@ def cmd_upstream_status(args):
         else:
             st = "正常"
         extra = f" · 连续失败 {a.get('consecutive_fails')}" if a.get("consecutive_fails") else ""
-        print(f"  {a.get('nickname') or str(a.get('uid') or '')[:8]}  {st} · 积分 {a.get('credits', 0)}{extra}")
+        cr, _from_snap, _at = _acct_credits(a, snap)
+        print(f"  {a.get('nickname') or str(a.get('uid') or '')[:8]}  {st} · 积分 {cr}{extra}")
     return EXIT_OK
 
 
