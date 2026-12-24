@@ -651,7 +651,8 @@ def main():
     if "global" in realms:
         bal.append(col("92", "国际 " + fmt_credit(bal_by_realm.get("global", 0))))
     if bal:
-        parts.append(col("92", "积分 ") + " · ".join(bal))
+        # 「积分」标签不染色（与「今日」「本轮」「缓存命中」一致），只给后面的数值上绿色
+        parts.append("积分 " + " · ".join(bal))
 
     line = " │ ".join(parts)
     if dwidth(ANSI_RE.sub("", line)) > MAX_VISIBLE:
