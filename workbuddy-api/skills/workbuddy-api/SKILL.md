@@ -70,6 +70,11 @@ wb switch use <模型>                 # 换模型：把槽位映射到指定模
 wb switch use global:gpt-6.3-astra   # 例：全部槽位 → global:gpt-6.3-astra（国际版）
 wb switch use cn:glm-5.4 --slot opus # 只切 Opus 档位（--slot sonnet|opus|haiku|... 或槽位模型名）
 wb switch use global:gpt-6-luna --dry-run   # 只看会改什么
+# 用户也可以直接在 Claude 里输入斜杠命令（已安装，参数同 wb-model 脚本）：
+#   /wb-model                              看当前 + 候选菜单
+#   /wb-model gpt-6-luna                   全部槽位换模型
+#   /wb-model sonnet global:gpt-6-luna      只切 Sonnet 档位
+#   /wb-model cn                           恢复国内版默认
 wb models --search gpt [--realm global|cn]  # 在两个版本目录里搜模型（带倍率、上下文），agent 用它挑候选
 wb switch models                     # 槽位列表（默认只读 cc-switch 数据库自动探测）
 wb switch models set deepseek-v4.1-flash kimi-k3.1-pro   # 写死列表到 ~/.config/workbuddy/config.json

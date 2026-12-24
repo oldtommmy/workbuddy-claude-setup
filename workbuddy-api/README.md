@@ -8,10 +8,12 @@
 ```
 workbuddy-api/
 ├── cli/wb                              # CLI（Python 3 stdlib，+x）
+├── cli/wb-model                        # /wb-model 斜杠命令的薄封装（wb switch 的参数糖，+x）
+├── commands/wb-model.md                # Claude Code 用户级 slash command（/wb-model）
 ├── skills/workbuddy-api/
 │   ├── SKILL.md                        # agent skill：排查 playbook、写操作纪律
 │   └── references/commands.md          # 完整命令参考
-├── install.sh                          # 符号链接安装 ~/.local/bin/wb 和 ~/.claude/skills/workbuddy-api
+├── install.sh                          # 符号链接安装 ~/.local/bin/wb、~/.claude/commands/wb-model.md 和 skill
 └── README.md
 ```
 
@@ -24,9 +26,27 @@ wb doctor
 
 安装做的事（均为符号链接，可重复执行）：
 - `~/.local/bin/wb` → `cli/wb`
+- `~/.local/bin/wb-model` → `cli/wb-model`（`/wb-model` 的参数解析脚本）
+- `~/.claude/commands/wb-model.md` → `commands/wb-model.md`（Claude Code 里的 `/wb-model` 斜杠命令）
 - `~/.claude/skills/workbuddy-api` → `skills/workbuddy-api`
 
-卸载：`rm -f ~/.local/bin/wb ~/.claude/skills/workbuddy-api`
+卸载：`rm -f ~/.local/bin/wb ~/.local/bin/wb-model ~/.claude/commands/wb-model.md ~/.claude/skills/workbuddy-api`
+
+## `/wb-model` 斜杠命令（像 `/model` 一样）
+
+在 Claude Code 里直接输入（不点 cc-switch、不开面板）：
+
+```text
+/wb-model                          看当前实际模型 + 免费/便宜候选菜单
+/wb-model gpt-6-luna               全部槽位切到该模型（裸名自动识别版本）
+/wb-model sonnet global:gpt-6-luna 只切 Sonnet 档位
+/wb-model opus global:minimax-m4   只切 Opus 档位
+/wb-model cn                       恢复国内版默认（deepseek-v4.1-flash / kimi-k3.1-pro）
+/wb-model global                   切到国际版账号池（模型名不变）
+/wb-model status                   只看状态
+```
+
+本质是把槽位模型名（cc-switch 发来的 `deepseek-v4.1-flash` / `kimi-k3.1-pro`）通过面板模型映射改写，所以 Claude Code 的 `/model` 选择不用动。终端里同样可用 `wb-model <参数>`（与上面参数一致）。
 
 ## 快速上手
 

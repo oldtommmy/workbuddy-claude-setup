@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""wb-model — 给斜杠命令 /wb-model 和终端用的薄封装，参数解析后转调 `wb switch`。
+
+用法：
+  wb-model                              当前状态 + 免费/低价候选速览 + 用法
+  wb-model status [--json]              只看当前状态
+  wb-model <模型> [--slot ...]          把槽位切到该模型（裸名自动识别版本；可透传 --slot/--dry-run）
+  wb-model <sonnet|opus|haiku|...> <模型>   只切某档位（语法糖，等价 wb switch use <模型> --slot <档位>）
+  wb-model cn [--dry-run]               切回国内版默认模型（wb switch cn）
+  wb-model global [--dry-run]           切到国际版账号池、模型名不变（wb switch global）
+  wb-model -h | --help | help           帮助
+
+只调 `wb`（HTTP API），不改 cc-switch 的任何文件。
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+TIERS = ("default", "sonnet", "opus", "haiku", "small", "subagent")
+
+USAGE = """\
+用法:
+  wb-model                                 当前状态 + 候选速览 + 用法
+  wb-model status                          当前档位 → 槽位 → 实际模型
+  wb-model <模型> [--slot 档位] [--dry-run]  切模型（如 gpt-6-luna / global:gpt-6.3-astra / cn:glm-5.4）
+  wb-model sonnet <模型>                    只切某档位（sonnet / opus / haiku / small / subagent / default）
+  wb-model cn                              切回国内版默认（恢复裸名）
+  wb-model global                          切到国际版账号池（模型名不变，自动加 global:）
+  wb-model --help                          本帮助
+"""
+
+
+def _wb_bin() -> str:
+    here = os.path.dirname(os.path.realpath(__file__))
+    sibling = os.path.join(here, "wb")
+    if os.path.isfile(sibling) and os.access(sibling, os.X_OK):
+        return sibling
+    return shutil.which("wb") or "wb"
+
+
+def _run(cmd_args: list[str], check_json: bool = False) -> int:
+    p = subprocess.run([_wb_bin()] + cmd_args)
+    return p.returncode
+
+
+def _run_json(cmd_args: list[str]):
+    p = subprocess.run([_wb_bin()] + cmd_args, capture_output=True, text=True)
+    if p.returncode != 0:
+        return None
+    try:
+        return json.loads(p.stdout)
+    except Exception:
+        return None
+
+
+def _credit_num(m: dict):
+    """从倍率字符串（如 'x0.11 credit' / 'x0.11'）取数字；没有返回 None。"""
+    raw = str(m.get("credits") or "")
+    match = re.search(r"x\s*([0-9]+(?:\.[0-9]+)?)", raw, re.I)
+    if match:
+        return float(match.group(1))
+    return None
+
+
+def _is_chat_model(m: dict) -> bool:
+    mid = str(m.get("id") or "").lower()
+    return not any(k in mid for k in ("image", "video", "kling"))
+
+
+def _fmt_model(m: dict) -> str:
+    mid = str(m.get("id") or "")
+    num = _credit_num(m)
+    label = ("免费" if num == 0 else f"x{num:g}") if num is not None else "?"
+    return f"{mid}({label})"
+
+
+def _menu() -> None:
+    data = _run_json(["models", "--json"]) or {}
+    models = [m for m in (data.get("models") or []) if isinstance(m, dict) and m.get("id") and _is_chat_model(m)]
+    free = [m for m in models if _credit_num(m) == 0]
+    free.sort(key=lambda m: str(m.get("id")))
+    print("\n免费模型（x0.00）:")
+    print("  " + ("  ".join(_fmt_model(m) for m in free) if free else "（暂无）"))
+    for realm, title in (("cn", "国内版便宜付费"), ("global", "国际版便宜付费")):
+        rows = []
+        for m in models:
+            num = _credit_num(m)
+            is_global = str(m.get("id") or "").lower().startswith("global:")
+            if (realm == "global") != is_global or num is None or num == 0:
+                continue
+            rows.append((num, m))
+        rows.sort(key=lambda t: t[0])
+        top = [_fmt_model(m) for _n, m in rows[:8]]
+        print(f"\n{title}（倍率最低的 8 个）:")
+        if not top:
+            print("  （无）")
+            continue
+        for i in range(0, len(top), 4):
+            print("  " + "  ".join(top[i:i + 4]))
+    print("\n更多: wb models --search gpt · wb models --realm global")
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if args and args[0] in ("-h", "--help", "help"):
+        print(USAGE)
+        return 0
+    if not args:
+        rc = _run(["switch", "status"])
+        _menu()
+        print("\n" + USAGE.rstrip())
+        return rc
+    head = args[0].lower()
+    if head == "status":
+        return _run(["switch", "status"] + args[1:])
+    if head in ("cn", "global"):
+        return _run(["switch", head] + args[1:])
+    if head in TIERS:
+        rest = args[1:]
+        if not rest or rest[0].startswith("-"):
+            print(f"错误: 档位 {head} 后面需要给模型名，例如: wb-model {head} global:gpt-6-luna", file=sys.stderr)
+            print(USAGE, file=sys.stderr)
+            return 2
+        model = rest[0]
+        return _run(["switch", "use", model, "--slot", head] + rest[1:])
+    return _run(["switch", "use"] + args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

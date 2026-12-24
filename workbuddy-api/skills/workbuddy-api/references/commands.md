@@ -87,6 +87,17 @@ cc-switch 发来的裸模型名是「槽位」（当前：`deepseek-v4.1-flash` 
 - 切换是网关级（影响所有发裸名的客户端）；单次请求仍可显式用 `cn:` / `global:` 前缀覆盖。
 - 例：`wb models --search gpt` → `wb switch use global:gpt-6.3-astra`（Claude Code 下一条请求起实际调 GPT-6.3-Astra）；切回 `wb switch cn`。
 
+### 斜杠命令 `/wb-model`（可选，随 install.sh 安装）
+
+`commands/wb-model.md` 装到 `~/.claude/commands/wb-model.md` 后，在 Claude Code 里输入 `/wb-model`，它执行 `~/.local/bin/wb-model`（`cli/wb-model`）再转成上面的 `wb switch` 命令：
+
+```text
+/wb-model                                 # 当前状态 + 免费/便宜候选速览 + 用法
+/wb-model <模型> [--slot 档位] [--dry-run]  # 换模型（裸名自动识别版本）
+/wb-model <sonnet|opus|haiku|...> <模型>    # 只切某档位（语法糖）
+/wb-model cn | global | status            # 恢复国内版默认 / 国际版账号池 / 只看状态
+```
+
 ## 设置项
 
 | 命令 | 说明 |
