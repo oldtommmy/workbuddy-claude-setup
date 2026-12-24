@@ -41,7 +41,10 @@ wb keys                          # API Key 列表
 wb keys create my-agent --quota-credit 500
 wb keys usage 1                  # 单把密钥的额度与用量
 wb model-map set sonnet=deepseek-v4.1-flash
-wb switch status                 # 当前走国内版还是国际版账号；wb switch global / cn 一键切换（不改 cc-switch）
+wb switch status                 # 当前走国内版还是国际版账号 / 实际调用哪个模型
+wb switch global                 # 切到国际版账号池 / wb switch cn 切回国内版默认（不改 cc-switch）
+wb switch use global:gpt-6.3-astra   # 换模型：Claude Code 实际改用 gpt（槽位映射，不用点 cc-switch）
+wb models --search gpt           # 搜可用模型（--realm global|cn 过滤；带倍率 / 上下文）
 wb settings list                 # 可读写的设置项；get/set 见下
 wb logs requests -n 20           # 最近请求日志
 wb tasks                         # 签到 / 做任务总览（每日计划、调度、上次执行）
@@ -62,7 +65,7 @@ wb service start                 # 面板没起时启动本地服务
   - 签到 / 做任务（`tasks`）：总览 `tasks`、任务记录 `tasks logs [collect|clear]`、签到记录 `tasks checkin-logs [clear]`、一键执行 `tasks run preview|claim|full [--wait]`、`tasks status` / `tasks stop`、每日计划 `tasks plan [show|set|run]`、定时领奖 `tasks claim-schedule`、令牌刷新 `tasks refresh-plan` / `tasks refresh-now`、调度归属 `tasks scheduler [keep upstream|panel]`、不参与定时任务 `tasks skip <id>`、`tasks claim-compensation`
   - 其它设置：`settings list|get|set`（upstream / pricing / gateway-cors / auto-update / github-mirror / proxy / proxy-pool / tap / watchdog / security / pg-sync）
   - 兜底：`wb api <METHOD> <PATH> [--body JSON|@文件]`
-- **账号切换**（`switch`）：网关按模型名版本前缀分池（裸名/`cn:` → 国内版，`global:` → 国际版）。`wb switch status|global|cn` 用面板模型映射把 cc-switch 发的裸模型名改写成 `global:<模型>` 或恢复裸名，不改 cc-switch 即可切账号；`wb switch models set|add|remove|reset` 管理参与切换的模型（默认只读探测 `~/.cc-switch/cc-switch.db`，读不到用 `deepseek-v4.1-flash, kimi-k3.1-pro`）；`wb accounts weight <id> <n>` 调同版本多账号的权重乘数
+- **账号 / 模型切换**（`switch`）：网关按模型名版本前缀分池（裸名/`cn:` → 国内版，`global:` → 国际版）。cc-switch 发来的裸模型名是槽位（`deepseek-v4.1-flash` = Sonnet/Haiku、`kimi-k3.1-pro` = Opus），`wb switch` 往面板模型映射写槽位映射，**不改 cc-switch**：`wb switch global|cn` 换账号池，`wb switch use <模型> [--slot sonnet|opus|...]` 换实际模型（裸名自动识别版本，两边都有要求 `cn:`/`global:` 前缀，查不到给相近候选），`wb switch cn` 恢复默认；`wb switch models set|add|remove|reset` 管理槽位（默认只读探测 `~/.cc-switch/cc-switch.db`）；`wb models --realm --search` 搜两个版本的模型目录；`wb accounts weight <id> <n>` 调同版本多账号的权重乘数
 - **服务控制**：`service start|stop|restart|status`（调 `workbuddy-native/workbuddy` 脚本）
 - **认证**：`login` / `logout`，cookie 过期自动重登
 
@@ -99,7 +102,7 @@ wb service start                 # 面板没起时启动本地服务
 ## 安全约定
 
 - 破坏性/有副作用的写操作需要 `--yes`：`restart`、`accounts force-cooling`、`accounts disable`、`accounts refresh`、`accounts delete`、`keys delete`、`keys reveal`
-- `accounts clear-cooling` 无需 `--yes`，但会短暂重启上游；`model-map set/unset`、`settings set`、`switch global|cn`、`switch models set|add|remove|reset`、`accounts weight` 会改配置（`accounts weight` 还会触发上游重载）
+- `accounts clear-cooling` 无需 `--yes`，但会短暂重启上游；`model-map set/unset`、`settings set`、`switch global|cn`、`switch use`、`switch models set|add|remove|reset`、`accounts weight` 会改配置（`accounts weight` 还会触发上游重载）
 - `keys create` 的明文 `wbk_...` 只输出一次，不回显到日志
 - 所有写操作走 HTTP API（不直接改 `manager.db` / 账号 JSON），副作用由服务端负责
 
@@ -109,4 +112,4 @@ wb service start                 # 面板没起时启动本地服务
 - 终端二维码是纯 Python 的 QR 编码器（byte 模式，自动选版本 / 纠错等级 / 掩码），已用 Apple Vision 解码验证
 - `wb accounts login`：`POST /api/auth/start` → 终端画码 → 每 2s `GET /api/auth/poll?state=...` 到终态（success / expired / invalid / account_mismatch / realm_mismatch）
 - 输出有 CJK 宽度对齐；`--json` 可放在命令前或后
-- `wb switch`：面板侧没有「当前账号」开关，账号按 realm 分池、由实际发往上游的模型名决定（网关代码 `db.realm_of_model` 按映射后名字判 realm）。所以切换 = 往 `model-map` 写 `<模型> → global:<模型>`；切回 = 删掉这条自映射。模型列表默认从 cc-switch 的 SQLite 只读探测（指向本面板的 Claude 供应商 env，去掉 `[1m]` 后缀），可用 `wb switch models set` 固化到 config.json
+- `wb switch`：面板侧没有「当前账号」开关，账号按 realm 分池、由实际发往上游的模型名决定（网关代码 `db.realm_of_model` 按映射后名字判 realm）。所以切换 = 往 `model-map` 写槽位映射：`<槽位> → global:<槽位>`（换账号池）、`<槽位> → <目标模型>`（换模型，国际版带 `global:` 前缀）；`wb switch cn` 删掉槽位映射恢复默认。槽位默认从 cc-switch 的 SQLite 只读探测（指向本面板的 Claude 供应商 env，去掉 `[1m]` 后缀），可用 `wb switch models set` 固化到 config.json；`switch use` 用 `GET /api/model-catalog?realm=...` 校验目标模型并处理重名/相近候选

@@ -1,6 +1,6 @@
 ---
 name: workbuddy-api
-description: 排查和配置本机 workbuddy 网关（workbuddy-manager 面板 :7864 + 上游 :7863，给 Claude / cc-switch 提供模型代理）。当用户说 workbuddy 连不上、报错、没额度、要刷新积分、签到、看账号冷却、扫码加号或重登、查请求日志、建或停用 API Key、改模型映射、看用量，或想不开面板网页就改 workbuddy 配置时使用。命令是 `wb`。
+description: 排查和配置本机 workbuddy 网关（workbuddy-manager 面板 :7864 + 上游 :7863，给 Claude / cc-switch 提供模型代理）。当用户说 workbuddy 连不上、报错、没额度、要刷新积分、签到、看账号冷却、扫码加号或重登、查请求日志、建或停用 API Key、改模型映射、看用量、想切换账号（国内版/国际版）或换模型（如“切到 gpt”），或想不开面板网页就改 workbuddy 配置时使用。命令是 `wb`。
 ---
 
 # workbuddy-api
@@ -47,33 +47,48 @@ wb keys create my-agent --quota-credit 500 --expires-days 30
 wb keys disable 2                    # 停用 / wb keys enable 2 启用
 wb model-map set sonnet=deepseek-v4.1-flash
 wb model-map unset sonnet            # 或 wb model-map 查看
-wb switch status                     # 当前走国内版还是国际版账号（见下节）
+wb switch status                     # 当前走国内版还是国际版账号、实际调用哪个模型（见下节）
 wb switch global                     # 一键切到国际版账号（不改 cc-switch，靠模型映射）
-wb switch cn                         # 一键切回国内版账号
+wb switch cn                         # 一键切回国内版默认模型
+wb switch use global:gpt-6.3-astra  # 换模型：让 Claude Code 实际用 gpt（cc-switch 不用改）
 wb accounts weight 2ec9ff86 2        # 账号权重乘数（同版本多号时调抽中概率；0 = 恢复默认）
 wb settings list                     # 可读写的设置项；wb settings get <名称> / set <名称> <JSON|@文件>
 wb accounts export -o backup.zip     # 导出全部账号凭证
 ```
 
-## 切换账号（国内版 / 国际版，`wb switch`）
+## 切换账号 / 换模型（`wb switch`）
 
 网关没有「当前账号」开关：账号按版本分池，**模型名决定走哪个池**（裸名 / `cn:` → 国内版账号；`global:` 前缀 → 国际版账号）。
-cc-switch 发的是裸模型名，所以 `wb switch` 用面板「模型映射」把裸名改写来切换，**不需要动 cc-switch**：
+cc-switch 发的是裸模型名（槽位：`deepseek-v4.1-flash` = Sonnet/Haiku，`kimi-k3.1-pro` = Opus），
+所以 `wb switch` 用面板「模型映射」改写槽位，**不需要动 cc-switch**：
 
 ```bash
-wb switch                            # = wb switch status：当前模式、切换模型、各版本账号与积分
-wb switch global                     # 切到国际版：deepseek-v4.1-flash → global:deepseek-v4.1-flash ...
-wb switch cn                         # 切回国内版：去掉自映射，恢复裸名（国内版默认）
-wb switch global --dry-run           # 只看会改什么
-wb switch models                     # 当前参与切换的模型名（默认只读 cc-switch 数据库自动探测）
+wb switch                            # = wb switch status：当前模式、cc-switch 档位 → 槽位、实际调用、各版本账号与积分
+wb switch global                     # 切到国际版：槽位 → global:<槽位原名>（模型不变，只换账号池）
+wb switch cn                         # 切回国内版默认：删除槽位映射（裸名 → deepseek-v4.1-flash / kimi-k3.1-pro）
+wb switch use <模型>                 # 换模型：把槽位映射到指定模型（cc-switch 和 Claude 设置都不用改）
+wb switch use global:gpt-6.3-astra   # 例：全部槽位 → global:gpt-6.3-astra（国际版）
+wb switch use cn:glm-5.4 --slot opus # 只切 Opus 档位（--slot sonnet|opus|haiku|... 或槽位模型名）
+wb switch use global:gpt-6-luna --dry-run   # 只看会改什么
+wb models --search gpt [--realm global|cn]  # 在两个版本目录里搜模型（带倍率、上下文），agent 用它挑候选
+wb switch models                     # 槽位列表（默认只读 cc-switch 数据库自动探测）
 wb switch models set deepseek-v4.1-flash kimi-k3.1-pro   # 写死列表到 ~/.config/workbuddy/config.json
 wb switch models add glm-5.4 / remove glm-5.4 / reset     # reset = 清除本地设置恢复自动探测
 ```
 
-- 切换模型列表来源：`config.json` 的 `switch_models` → 只读 `~/.cc-switch/cc-switch.db` 里指向本面板的 Claude 供应商 env（去掉 `[1m]` 后缀）→ 内置默认（`deepseek-v4.1-flash, kimi-k3.1-pro`）。
-- 目标版本的模型目录里没有的模型会报错拒绝（`--skip-missing` 跳过）；已有自定义映射冲突会报错（`--force` 覆盖）。
+**用户说「换到/切到某模型」（如“切到 gpt”）时的流程**：
+
+1. `wb models --search <关键词>` 看有哪些候选（`global:` 前缀 = 国际版账号池；倍率 x0.00 是免费），必要时把候选和倍率列给用户选
+2. `wb switch use <目标>`：裸名自动查两边目录——只有一边有就用那一边；**两边都有会报错**，此时按用户想用的账号池/倍率加 `cn:` 或 `global:` 前缀重试；查不到时命令会给出相近模型候选
+3. 验证：`wb switch status`（或下一条请求后 `wb logs requests -n 3` 看 `mapped_model` / `realm`）
+4. 切回默认：`wb switch cn`；只换账号池不换模型：`wb switch global` / `wb switch cn`
+
+其它规则：
+
+- 槽位列表来源：`config.json` 的 `switch_models` → 只读 `~/.cc-switch/cc-switch.db` 里指向本面板的 Claude 供应商 env（去掉 `[1m]` 后缀）→ 内置默认（`deepseek-v4.1-flash, kimi-k3.1-pro`）。
+- `wb switch global` 遇到目标版本目录里没有的槽位会报错拒绝（`--skip-missing` 跳过）；`wb switch cn` 恢复默认同样校验。
 - 同版本多账号：平滑加权轮询，`wb accounts weight <id> <0.1–100>` 设乘数（0 = 恢复默认 1.0；会触发上游重载）；`wb accounts disable/enable` 可把某个号移出/放回池子。
-- 切换是网关级：所有发裸模型名的客户端都会跟着切；想单独用另一版本可在请求里显式带 `cn:` / `global:` 前缀。
+- 切换是网关级：所有发裸模型名的客户端都会跟着变；单次请求仍可显式带 `cn:` / `global:` 前缀（如 `cn:glm-5.4`）。
 
 ## 签到 / 做任务（`wb tasks`）
 
@@ -120,7 +135,7 @@ wb tasks checkin-logs [--uid ID] [--days 7]   # 签到记录；checkin-logs clea
   - `wb tasks skip <id> --yes`（账号不再参与上游定时任务：签到 / 保活 / 旅行等；`--off` 恢复不需 --yes）
   - `wb tasks logs clear --yes` / `wb tasks checkin-logs clear --yes`（清空记录）
   - `wb tasks run claim --wait`（对腾讯发起领奖写入）；`wb tasks run full --confirm` 会伪造活跃上报，**必须用户明确同意**，且先跑 `preview`
-- 无需 `--yes` 但会触发外部调用、短暂重启上游或改变配置：`wb accounts clear-cooling`、`wb accounts refresh-credits`（不带 `--cached` 时强制查腾讯）、`wb accounts checkin-all`、`wb accounts weight`（触发上游重载）、`wb model-map set/unset`、`wb settings set`、`wb switch global|cn`（改模型映射：影响所有经网关的裸名请求，先确认用户要切哪个版本）、`wb switch models set|add|remove|reset`（改本地配置）、`wb tasks plan set`、`wb tasks claim-schedule on|off`、`wb tasks refresh-plan on|off`、`wb tasks scheduler keep`、`wb tasks plan run <task>`、`wb tasks refresh-now`、`wb tasks claim-compensation`
+- 无需 `--yes` 但会触发外部调用、短暂重启上游或改变配置：`wb accounts clear-cooling`、`wb accounts refresh-credits`（不带 `--cached` 时强制查腾讯）、`wb accounts checkin-all`、`wb accounts weight`（触发上游重载）、`wb model-map set/unset`、`wb settings set`、`wb switch global|cn` / `wb switch use <模型>`（`--dry-run` 只读；不带则改模型映射：影响所有经网关的裸名请求，先确认用户要切哪个模型/版本）、`wb switch models set|add|remove|reset`（改本地配置）、`wb tasks plan set`、`wb tasks claim-schedule on|off`、`wb tasks refresh-plan on|off`、`wb tasks scheduler keep`、`wb tasks plan run <task>`、`wb tasks refresh-now`、`wb tasks claim-compensation`
 - **`wb accounts login` 是交互操作**：先告诉用户「终端里会出现二维码，请用手机扫」，再执行；不要自己重复轮询。`--no-wait` 只发起不等待。
 - 不要把 `wbk_` 密钥明文写进回复或日志；`wb keys create` 的明文只给用户看一次。
 - 不要直接改 `manager.db` 或账号 JSON 文件——用 `wb` / `wb api`，冷却计算、上游重载、缓存失效这些副作用都在服务端。

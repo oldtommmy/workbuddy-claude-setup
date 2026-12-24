@@ -65,24 +65,27 @@
 
 例：`wb model-map set sonnet=deepseek-v4.1-flash opus=kimi-k3.1-pro`
 
-## 切换账号 / 版本（`wb switch`）
+## 切换账号 / 模型（`wb switch`）
 
 网关按模型名的版本前缀分池：裸名或 `cn:` → 国内版账号，`global:` → 国际版账号。
-`wb switch` 通过面板模型映射（`/api/settings/model-map`）把裸名改写成 `global:<模型>` 或恢复裸名，**不用改 cc-switch**。
+cc-switch 发来的裸模型名是「槽位」（当前：`deepseek-v4.1-flash` = Sonnet/Haiku，`kimi-k3.1-pro` = Opus）。
+`wb switch` 通过面板模型映射（`/api/settings/model-map`）改写槽位，**不用改 cc-switch**。
 
 | 命令 | 说明 |
 |---|---|
-| `wb switch` / `wb switch status` | 当前模式（cn / global / mixed）、切换模型、各模型生效版本与映射、各版本账号与积分 |
-| `wb switch global [--models a,b] [--dry-run] [--skip-missing] [--force]` | 切到国际版：`<模型> → global:<模型>`；先校验模型在国际版目录里；已有自定义映射需 `--force` |
-| `wb switch cn [--models a,b] [--dry-run] [--skip-missing] [--force]` | 切回国内版：删除自映射（`<模型> → global:<模型>` / `cn:<模型>`）恢复裸名；自定义映射不动 |
-| `wb switch models` / `show` | 查看参与切换的模型名与来源（`config` / `cc-switch` / `默认`） |
-| `wb switch models set <模型...>` | 写死列表到 `~/.config/workbuddy/config.json` 的 `switch_models` |
-| `wb switch models add <模型...>` / `remove <模型...>` | 增 / 删切换模型（写入 config.json） |
+| `wb switch` / `wb switch status` | 当前模式（cn / global / mixed）、cc-switch 档位 → 槽位、每个槽位的实际调用与版本、各版本账号与积分 |
+| `wb switch global [--models a,b] [--dry-run] [--skip-missing]` | 切到国际版账号池（模型不变）：每个槽位 → `global:<槽位原名>`；先校验槽位在国际版目录里 |
+| `wb switch cn [--models a,b] [--dry-run] [--skip-missing]` | 切回国内版默认模型：删除各槽位映射（含 `use` 切过去的模型），恢复裸名 |
+| `wb switch use <模型> [--slot sonnet\|opus\|haiku\|...] [--dry-run]` | 换模型：槽位 → 指定模型（默认全部槽位；`--slot` 只切某档位或某槽位模型名）。裸名自动查两边目录：只有一边有就用那一边，两边都有报错要求写 `cn:` / `global:` 前缀；查不到给出相近候选 |
+| `wb switch models` / `show` | 查看槽位列表与来源（`config` / `cc-switch` / `默认`） |
+| `wb switch models set <模型...>` | 写死槽位列表到 `~/.config/workbuddy/config.json` 的 `switch_models` |
+| `wb switch models add <模型...>` / `remove <模型...>` | 增 / 删槽位（写入 config.json） |
 | `wb switch models reset` | 清除本地 `switch_models`，恢复自动探测（cc-switch → 内置默认） |
 
-- 模型列表来源优先级：config.json `switch_models` → 只读 `~/.cc-switch/cc-switch.db` 中 `ANTHROPIC_BASE_URL` 指向本面板的 Claude 供应商 env（`ANTHROPIC_*MODEL` / `CLAUDE_CODE_SUBAGENT_MODEL`，去掉 `[1m]` 后缀）→ 内置默认 `deepseek-v4.1-flash, kimi-k3.1-pro`。
-- 目标版本目录（`GET /api/model-catalog?realm=...`）里没有的模型：默认报错不写入，`--skip-missing` 跳过。
+- 槽位来源优先级：config.json `switch_models` → 只读 `~/.cc-switch/cc-switch.db` 中 `ANTHROPIC_BASE_URL` 指向本面板的 Claude 供应商 env（`ANTHROPIC_*MODEL` / `CLAUDE_CODE_SUBAGENT_MODEL`，去掉 `[1m]` 后缀）→ 内置默认 `deepseek-v4.1-flash, kimi-k3.1-pro`。
+- 目标版本目录（`GET /api/model-catalog?realm=...`）里没有的槽位：默认报错不写入，`--skip-missing` 跳过。
 - 切换是网关级（影响所有发裸名的客户端）；单次请求仍可显式用 `cn:` / `global:` 前缀覆盖。
+- 例：`wb models --search gpt` → `wb switch use global:gpt-6.3-astra`（Claude Code 下一条请求起实际调 GPT-6.3-Astra）；切回 `wb switch cn`。
 
 ## 设置项
 
@@ -137,7 +140,7 @@
 | 命令 | 说明 |
 |---|---|
 | `wb upstream` / `wb upstream status` | 上游 connected / healthy / cooling / disabled 及每账号状态 |
-| `wb models` | 上游可用模型（ID、倍率、上下文） |
+| `wb models [--realm cn\|global\|all] [--search 词]` | 可用模型（ID、倍率、上下文；`--realm` 按版本过滤，`--search` 按 ID/名称/说明模糊搜索） |
 | `wb stats` | 今日 / 本周 / 累计用量、失败数、未定价条数、用量健康 |
 | `wb restart --yes` | 重启上游以重载账号池（POST `/api/restart`） |
 
